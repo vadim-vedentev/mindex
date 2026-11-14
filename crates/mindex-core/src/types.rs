@@ -1,0 +1,494 @@
+use crate::epistemic::EffectiveState;
+use crate::error::CoreError;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+use std::str::FromStr;
+use ulid::Ulid;
+
+/// Monotonic time-ordered unique identifier backed by a 128-bit ULID.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MemoryId(pub Ulid);
+
+impl MemoryId {
+    /// Generates a new ULID with current UTC millisecond timestamp and CSPRNG entropy.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Ulid::new())
+    }
+
+    /// Extracts the 48-bit UTC millisecond timestamp encoded in this ULID.
+    #[must_use]
+    pub fn timestamp_ms(&self) -> u64 {
+        self.0.timestamp_ms()
+    }
+
+    /// Returns the big-endian 16-byte representation suitable for sorted KV keys.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 16] {
+        self.0.to_bytes()
+    }
+
+    /// Reconstructs a `MemoryId` from raw 16-byte big-endian representation.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(Ulid::from_bytes(bytes))
+    }
+
+    /// Constructs the minimum ULID for a given millisecond timestamp (for range scan bounds).
+    #[must_use]
+    pub fn min_for_timestamp_ms(ms: u64) -> Self {
+        let clamped = u128::from(ms) << 80;
+        Self(Ulid::from(clamped))
+    }
+
+    /// Constructs the maximum ULID for a given millisecond timestamp (for range scan bounds).
+    #[must_use]
+    pub fn max_for_timestamp_ms(ms: u64) -> Self {
+        let clamped = (u128::from(ms) << 80) | ((1_u128 << 80) - 1);
+        Self(Ulid::from(clamped))
+    }
+}
+
+impl Default for MemoryId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for MemoryId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MemoryId({})", self.0)
+    }
+}
+
+impl fmt::Display for MemoryId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for MemoryId {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ulid::from_string(s.trim())
+            .map(Self)
+            .map_err(|_| CoreError::InvalidId(s.to_owned()))
+    }
+}
+
+impl Serialize for MemoryId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&self.0.to_string())
+        } else {
+            self.0.to_bytes().serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MemoryId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            let s = String::deserialize(deserializer)?;
+            Self::from_str(&s).map_err(serde::de::Error::custom)
+        } else {
+            let bytes = <[u8; 16]>::deserialize(deserializer)?;
+            Ok(Self::from_bytes(bytes))
+        }
+    }
+}
+
+/// Validated hierarchical domain namespace (`"repo/mindex/storage"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Namespace(String);
+
+impl Namespace {
+    pub const MAX_BYTES: usize = 128;
+
+    /// Parses and normalizes a namespace string (`"default"` when empty/whitespace).
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        let trimmed = raw.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return Ok(Self("default".to_owned()));
+        }
+        let normalized = trimmed.to_ascii_lowercase();
+        if normalized.len() > Self::MAX_BYTES {
+            return Err(CoreError::InvalidNamespace(raw.to_owned()));
+        }
+        for seg in normalized.split('/') {
+            if seg.is_empty()
+                || !seg
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-' || b == b'.')
+            {
+                return Err(CoreError::InvalidNamespace(raw.to_owned()));
+            }
+        }
+        Ok(Self(normalized))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` if `self` equals `prefix` or is a hierarchical child (`"prefix/..."`).
+    #[must_use]
+    pub fn matches_prefix(&self, prefix: &Self) -> bool {
+        self.0 == prefix.0
+            || (self.0.starts_with(&prefix.0)
+                && self.0.as_bytes().get(prefix.0.len()) == Some(&b'/'))
+    }
+}
+
+impl Default for Namespace {
+    fn default() -> Self {
+        Self("default".to_owned())
+    }
+}
+
+impl fmt::Display for Namespace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Semantic category of an atomic memory item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    Fact,
+    Decision,
+    Procedure,
+    Pitfall,
+    #[default]
+    Observation,
+    Task,
+    SessionDigest,
+}
+
+impl MemoryKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fact => "fact",
+            Self::Decision => "decision",
+            Self::Procedure => "procedure",
+            Self::Pitfall => "pitfall",
+            Self::Observation => "observation",
+            Self::Task => "task",
+            Self::SessionDigest => "session_digest",
+        }
+    }
+
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            Self::Fact => 1,
+            Self::Decision => 2,
+            Self::Procedure => 3,
+            Self::Pitfall => 4,
+            Self::Observation => 5,
+            Self::Task => 6,
+            Self::SessionDigest => 7,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Fact),
+            2 => Some(Self::Decision),
+            3 => Some(Self::Procedure),
+            4 => Some(Self::Pitfall),
+            5 => Some(Self::Observation),
+            6 => Some(Self::Task),
+            7 => Some(Self::SessionDigest),
+            _ => None,
+        }
+    }
+}
+
+/// Git object subtype for structured VCS references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitObjKind {
+    Commit,
+    Tree,
+    Blob,
+    Tag,
+    Branch,
+    Diff,
+}
+
+impl GitObjKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Tree => "tree",
+            Self::Blob => "blob",
+            Self::Tag => "tag",
+            Self::Branch => "branch",
+            Self::Diff => "diff",
+        }
+    }
+}
+
+/// Canonical external or internal reference attached to a memory item.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RefTarget {
+    Memory {
+        id: MemoryId,
+    },
+    GitObject {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        kind: GitObjKind,
+        oid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    Session {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<u64>,
+    },
+    FileSpan {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_start: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_end: Option<u32>,
+    },
+    Uri {
+        scheme: String,
+        value: String,
+    },
+}
+
+impl RefTarget {
+    pub const KIND_MEMORY: u8 = 1;
+    pub const KIND_GIT_OBJECT: u8 = 2;
+    pub const KIND_SESSION: u8 = 3;
+    pub const KIND_FILE_SPAN: u8 = 4;
+    pub const KIND_URI: u8 = 5;
+
+    /// Normalizes path separators, git OID casing, and validates non-empty identifiers.
+    pub fn normalize(self) -> Result<Self, CoreError> {
+        match self {
+            Self::Memory { id } => Ok(Self::Memory { id }),
+            Self::GitObject {
+                repo,
+                kind,
+                oid,
+                path,
+            } => {
+                let oid_norm = oid.trim().to_ascii_lowercase();
+                if oid_norm.is_empty() {
+                    return Err(CoreError::InvalidReference(
+                        "git_object.oid must be non-empty".to_owned(),
+                    ));
+                }
+                let repo_norm = repo
+                    .map(|r| r.trim().to_ascii_lowercase())
+                    .filter(|r| !r.is_empty());
+                let path_norm = path.map(|p| normalize_posix_path(&p)).filter(|p| !p.is_empty());
+                Ok(Self::GitObject {
+                    repo: repo_norm,
+                    kind,
+                    oid: oid_norm,
+                    path: path_norm,
+                })
+            }
+            Self::Session {
+                agent,
+                session_id,
+                step,
+            } => {
+                let sid = session_id.trim().to_owned();
+                if sid.is_empty() {
+                    return Err(CoreError::InvalidReference(
+                        "session.session_id must be non-empty".to_owned(),
+                    ));
+                }
+                let agent_norm = agent
+                    .map(|a| a.trim().to_ascii_lowercase())
+                    .filter(|a| !a.is_empty());
+                Ok(Self::Session {
+                    agent: agent_norm,
+                    session_id: sid,
+                    step,
+                })
+            }
+            Self::FileSpan {
+                path,
+                line_start,
+                line_end,
+            } => {
+                let norm = normalize_posix_path(&path);
+                if norm.is_empty() {
+                    return Err(CoreError::InvalidReference(
+                        "file_span.path must be non-empty".to_owned(),
+                    ));
+                }
+                Ok(Self::FileSpan {
+                    path: norm,
+                    line_start,
+                    line_end,
+                })
+            }
+            Self::Uri { scheme, value } => {
+                let scheme_norm = scheme.trim().to_ascii_lowercase();
+                let val_norm = value.trim().to_owned();
+                if scheme_norm.is_empty() || val_norm.is_empty() {
+                    return Err(CoreError::InvalidReference(
+                        "uri.scheme and uri.value must be non-empty".to_owned(),
+                    ));
+                }
+                Ok(Self::Uri {
+                    scheme: scheme_norm,
+                    value: val_norm,
+                })
+            }
+        }
+    }
+
+    /// Produces `(ref_kind_byte, canonical_lookup_key)` used for `0x05ref:` index entries
+    /// and shared-reference associative bridge keys.
+    #[must_use]
+    pub fn canonical_index_key(&self) -> (u8, String) {
+        match self {
+            Self::Memory { id } => (Self::KIND_MEMORY, id.to_string()),
+            Self::GitObject { kind, oid, .. } => {
+                (Self::KIND_GIT_OBJECT, format!("{}:{oid}", kind.as_str()))
+            }
+            Self::Session { session_id, .. } => (Self::KIND_SESSION, session_id.clone()),
+            Self::FileSpan { path, .. } => (Self::KIND_FILE_SPAN, path.clone()),
+            Self::Uri { scheme, value } => (Self::KIND_URI, format!("{scheme}:{value}")),
+        }
+    }
+
+    /// Produces a searchable plain-text summary for full-text indexing.
+    #[must_use]
+    pub fn search_tokens(&self) -> String {
+        match self {
+            Self::Memory { id } => format!("mem {id}"),
+            Self::GitObject {
+                repo,
+                kind,
+                oid,
+                path,
+            } => {
+                let mut parts = vec!["git".to_owned(), kind.as_str().to_owned(), oid.clone()];
+                if let Some(r) = repo {
+                    parts.push(r.clone());
+                }
+                if let Some(p) = path {
+                    parts.push(p.clone());
+                }
+                parts.join(" ")
+            }
+            Self::Session {
+                agent, session_id, ..
+            } => match agent {
+                Some(a) => format!("session {a} {session_id}"),
+                None => format!("session {session_id}"),
+            },
+            Self::FileSpan { path, .. } => format!("file {path}"),
+            Self::Uri { scheme, value } => format!("{scheme} {value}"),
+        }
+    }
+
+    /// Associative bridge weight when two distinct memories share this reference.
+    #[must_use]
+    pub const fn shared_bridge_weight(&self) -> f32 {
+        match self {
+            Self::Memory { .. } => 0.70,
+            Self::GitObject { .. } | Self::FileSpan { .. } | Self::Uri { .. } => 0.50,
+            Self::Session { .. } => 0.35,
+        }
+    }
+}
+
+/// Normalizes redundant `./`, `\`, and repeated `/` components without filesystem I/O.
+#[must_use]
+pub fn normalize_posix_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else if !replaced.starts_with('/') {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if replaced.starts_with('/') {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+/// How the memory was captured during an agent run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    #[default]
+    Auto,
+    Explicit,
+}
+
+/// Attribution metadata stored alongside the immutable memory item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CaptureSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub mode: CaptureMode,
+}
+
+/// Immutable memory record persisted in `SurrealKV`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryItem {
+    pub id: MemoryId,
+    pub created_at_ms: u64,
+    pub namespace: Namespace,
+    pub kind: MemoryKind,
+    pub summary: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub references: Vec<RefTarget>,
+    pub source: CaptureSource,
+    pub content_hash: u64,
+    pub simhash: u64,
+}
+
+/// Compact context-window projection returned by default in search/associative recall.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryCard {
+    pub id: MemoryId,
+    pub created_at_ms: u64,
+    pub namespace: Namespace,
+    pub kind: MemoryKind,
+    pub effective_state: EffectiveState,
+    pub summary: String,
+    pub tags: Vec<String>,
+    pub ref_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<RefTarget>,
+}

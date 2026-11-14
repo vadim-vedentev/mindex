@@ -1,0 +1,20 @@
+//! Core domain types, epistemic systematic, validation, and normalization for `mindex`.
+
+pub mod epistemic;
+pub mod error;
+pub mod guardrails;
+pub mod types;
+
+pub use epistemic::{
+    CompactEdge, EdgeAssertion, EdgeKind, EffectiveState, fold_effective_state,
+};
+pub use error::CoreError;
+pub use guardrails::{
+    MAX_BODY_BYTES, MAX_REFERENCES, MAX_SUMMARY_BYTES, MAX_TAGS, MAX_TAG_BYTES, MemoryDraft,
+    RelationDraft, SOFT_BODY_BYTES, build_edge_assertion, compute_content_hash, compute_simhash,
+    estimate_tokens, hamming_distance, scan_secrets, validate_and_build,
+};
+pub use types::{
+    CaptureMode, CaptureSource, GitObjKind, MemoryCard, MemoryId, MemoryItem, MemoryKind,
+    Namespace, RefTarget, normalize_posix_path,
+};
