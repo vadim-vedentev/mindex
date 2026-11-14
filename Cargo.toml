@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mindex-core",
+    "crates/mindex-store",
+    "crates/mindex-query",
+    "crates/mindex-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.94"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+
+[workspace.dependencies]
+mindex-core = { path = "crates/mindex-core" }
+mindex-store = { path = "crates/mindex-store" }
+mindex-query = { path = "crates/mindex-query" }
+
+rmcp = { version = "3.10", features = [
+    "server",
+    "macros",
+    "schemars",
+    "transport-io",
+    "transport-streamable-http-server",
+] }
+surrealkv = "1.0"
+tantivy = "0.27"
+
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["use-std"] }
+ulid = { version = "1", features = ["serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+dashmap = "6"
+arc-swap = "1"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+dirs = "6"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tempfile = "3"
+bytes = "1"
+tokio-util = { version = "0.7", features = ["codec"] }
+futures = "0.3"
