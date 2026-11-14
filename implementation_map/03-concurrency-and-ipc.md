@@ -56,18 +56,18 @@ Multiple local AI tools (e.g., 4 parallel subagents or separate IDE windows) oft
 ### Solution: Leader Election + Unix Domain Socket (`mindex.sock`) Proxy
 
 Within `<data_dir>`:
-- `mindex.lock` — `flock(LOCK_EX | LOCK_NB)` leader election file containing `{ pid, sock_path, proto_version }`.
-- `mindex.sock` — local Unix Domain Socket speaking framed length-prefixed JSON-RPC / `rmcp` internal IPC requests.
+- `mindex.lock` — exclusive non-blocking OS file lock (`std::fs::File::try_lock`, zero `unsafe`) containing `{ pid, sock_path, proto_version }`.
+- `mindex.sock` — local Unix Domain Socket speaking newline-delimited JSON-RPC over async duplex streams.
 
 **Startup Algorithm (`mindex stdio`):**
-1. Attempt non-blocking `flock` on `mindex.lock`.
+1. Attempt non-blocking lock on `mindex.lock`.
 2. **If lock acquired (Leader):**
    - Open `SurrealKV` + `Tantivy` + `HotGraphCache`.
-   - Bind `mindex.sock` (cleaning stale socket only after acquiring `flock`) and accept concurrent UDS client streams alongside local `stdin/stdout` MCP traffic.
-   - If another `stdio` client connects while Leader's own `stdin` closes (EOF): configurable `--linger-secs` (default `5s` grace or `--daemon` persistent) OR clean shutdown after releasing lock so a remaining worker re-elects cleanly; even better, spawn/hand off seamlessly by having clients retry leader election on socket EOF (`backoff 10..50ms`, max 5 retries)!
+   - Bind `mindex.sock` (cleaning stale socket only after acquiring lock) and accept concurrent UDS client streams alongside local `stdin/stdout` MCP traffic.
+   - On Leader `stdin` EOF (after optional `--linger-secs`, default `0s`), cleanly drain in-flight UDS calls, close `SurrealKV` + `Tantivy`, remove `mindex.sock`, and release `mindex.lock`.
 3. **If lock held (Follower):**
-   - Connect to `mindex.sock` and act as a zero-overhead async duplex proxy between its `stdin/stdout` MCP pipe and the Leader's engine over UDS.
-   - If `mindex.sock` fails/resets mid-startup (leader crashed or exited), loop back to Step 1 and race to become the new Leader.
+   - Connect to `mindex.sock` and act as a full-duplex JSON-RPC proxy between `stdin/stdout` and Leader's UDS listener, caching only the `initialize`/`initialized` preamble.
+   - If `mindex.sock` disconnects while idle (`in_flight` empty), stay lazily detached and reconnect/self-promote only if a new `stdin` request arrives; if requests are in flight or a new request arrives, re-race leadership election (`10..50ms` backoff), promote in-process or attach to the new Leader, replay `initialize` + pending requests seamlessly without breaking the MCP pipe.
 
 **Explicit Daemon Mode (`mindex serve --http 127.0.0.1:PORT`):**
 - Always acts as persistent Leader (holding `mindex.lock`), simultaneously serving Streamable HTTP `/mcp` AND `mindex.sock` so any local `stdio` tool automatically shares the running daemon seamlessly!

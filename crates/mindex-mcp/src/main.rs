@@ -1,23 +1,30 @@
-//! `mindex` MCP v2.x server binary (`stdio` & Streamable HTTP).
+//! `mindex` MCP v2.x server binary, CLI tools, and multi-process UDS broker.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use mindex_mcp::{DEFAULT_HTTP_ADDR, MindexServer, serve_http};
-use mindex_query::QueryEngine;
+use mindex_core::Namespace;
+use mindex_mcp::broker::{
+    call_tool_over_uds, run_http_leader, run_stdio_auto_broker, try_acquire_leader_lock,
+};
+use mindex_mcp::DEFAULT_HTTP_ADDR;
+use mindex_query::{DetailLevel, MemoryQuery, QueryEngine, StatusFilter};
 use mindex_store::{MemoryStore, StoreConfig};
-use rmcp::{ServiceExt, transport::stdio};
+use serde_json::{Value, json};
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(name = "mindex", version, about = "Local Associative Memory Index MCP server")]
 struct Cli {
-    /// Directory storing SurrealKV & Tantivy files (defaults to XDG local data dir / mindex).
+    /// Directory storing SurrealKV & Tantivy files (defaults to .mindex or XDG local data dir / mindex).
     #[arg(long, env = "MINDEX_DATA_DIR", global = true)]
     data_dir: Option<PathBuf>,
+
+    /// Use ./.mindex in the current working directory.
+    #[arg(long, global = true)]
+    local: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -25,26 +32,187 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run MCP v2.x server over stdio (default).
-    Stdio,
-    /// Run Streamable HTTP MCP v2.x server.
+    /// Run MCP v2.x server over stdio with transparent UDS auto-broker (default).
+    Stdio {
+        /// Optional grace period (seconds) to keep serving UDS peers after stdio EOF.
+        #[arg(long, default_value_t = 0)]
+        linger_secs: u64,
+    },
+    /// Run Streamable HTTP MCP v2.x daemon (also exposes mindex.sock for local stdio processes).
     Serve {
         #[arg(long, default_value = DEFAULT_HTTP_ADDR)]
         http: SocketAddr,
     },
+    /// Inspect store statistics, namespaces, and recent active memories.
+    Inspect {
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export all immutable memories and edges to JSONL.
+    Export {
+        path: PathBuf,
+    },
+    /// Import memories and edges from a JSONL snapshot.
+    Import {
+        path: PathBuf,
+    },
+    /// Rebuild the Tantivy full-text index from persisted SurrealKV records.
+    RebuildFts,
 }
 
-fn resolve_data_dir(explicit: Option<PathBuf>) -> PathBuf {
+fn resolve_data_dir(explicit: Option<PathBuf>, local: bool) -> PathBuf {
     if let Some(dir) = explicit {
         return dir;
     }
     let cwd_local = PathBuf::from(".mindex");
-    if cwd_local.is_dir() {
+    if local || cwd_local.is_dir() {
         return cwd_local;
     }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("mindex")
+}
+
+async fn run_inspect(data_dir: &Path, prefix: Option<&str>, limit: usize, as_json: bool) -> Result<()> {
+    let payload: Value = if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
+        let store = std::sync::Arc::new(MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?);
+        let query = QueryEngine::new(std::sync::Arc::clone(&store));
+        let parsed_ns = prefix.map(Namespace::parse).transpose()?;
+        let stats = store.stats();
+        let namespaces = store.namespace_stats(parsed_ns.as_ref());
+        let recent = query.query(MemoryQuery {
+            namespace: parsed_ns,
+            include_sub_namespaces: true,
+            status_filter: StatusFilter::ActiveOnly,
+            associate_depth: 0,
+            detail: DetailLevel::Cards,
+            limit: limit.clamp(1, 50),
+            max_tokens: None,
+            ..Default::default()
+        })?;
+        store.close().await?;
+        drop(lease);
+        json!({
+            "stats": stats,
+            "namespaces": namespaces,
+            "recent": recent.hits,
+        })
+    } else {
+        let stats = call_tool_over_uds(data_dir, "memory_maintain", json!({ "action": "stats" })).await?;
+        let namespaces = call_tool_over_uds(
+            data_dir,
+            "memory_namespaces",
+            json!({ "prefix": prefix }),
+        )
+        .await?;
+        let recent = call_tool_over_uds(
+            data_dir,
+            "memory_query",
+            json!({
+                "namespace": prefix,
+                "associate_depth": 0,
+                "limit": limit.clamp(1, 50),
+            }),
+        )
+        .await?;
+        json!({
+            "stats": stats["structuredContent"],
+            "namespaces": namespaces["structuredContent"]["namespaces"],
+            "recent": recent["structuredContent"]["hits"],
+        })
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "mindex data_dir: {}",
+            payload["stats"]["data_dir"].as_str().unwrap_or("")
+        );
+        println!(
+            "memories: {} | namespaces: {} | pending_fts: {}",
+            payload["stats"]["total_memories"],
+            payload["stats"]["namespaces"],
+            payload["stats"]["pending_fts_docs"]
+        );
+        if let Some(hits) = payload["recent"].as_array() {
+            for hit in hits {
+                let card = &hit["card"];
+                println!(
+                    "- [{}] ({}) {}: {}",
+                    card["id"].as_str().unwrap_or(""),
+                    card["namespace"].as_str().unwrap_or(""),
+                    card["kind"].as_str().unwrap_or(""),
+                    card["summary"].as_str().unwrap_or(""),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_export(data_dir: &Path, path: &Path) -> Result<()> {
+    let out = if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
+        let store = MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?;
+        let count = store.export_jsonl(path)?;
+        store.close().await?;
+        drop(lease);
+        json!({ "records_exported": count, "path": path.display().to_string() })
+    } else {
+        let res = call_tool_over_uds(
+            data_dir,
+            "memory_maintain",
+            json!({ "action": "export_jsonl", "path": path.display().to_string() }),
+        )
+        .await?;
+        res["structuredContent"].clone()
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+async fn run_import(data_dir: &Path, path: &Path) -> Result<()> {
+    let out = if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
+        let store = MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?;
+        let (memories, edges) = store.import_jsonl(path).await?;
+        store.close().await?;
+        drop(lease);
+        json!({ "memories_imported": memories, "edges_imported": edges, "path": path.display().to_string() })
+    } else {
+        let res = call_tool_over_uds(
+            data_dir,
+            "memory_maintain",
+            json!({ "action": "import_jsonl", "path": path.display().to_string() }),
+        )
+        .await?;
+        res["structuredContent"].clone()
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+async fn run_rebuild_fts(data_dir: &Path) -> Result<()> {
+    let out = if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
+        let store = MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?;
+        let indexed = store.rebuild_fts().await?;
+        store.close().await?;
+        drop(lease);
+        json!({ "indexed_items": indexed })
+    } else {
+        let res = call_tool_over_uds(
+            data_dir,
+            "memory_maintain",
+            json!({ "action": "rebuild_fts" }),
+        )
+        .await?;
+        res["structuredContent"].clone()
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
 }
 
 #[tokio::main]
@@ -57,29 +225,40 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let data_dir = resolve_data_dir(cli.data_dir);
-    let store = Arc::new(MemoryStore::open(StoreConfig::new(data_dir.clone())).await?);
-    let query = Arc::new(QueryEngine::new(Arc::clone(&store)));
-    let server = MindexServer::new(Arc::clone(&store), query);
+    let data_dir = resolve_data_dir(cli.data_dir, cli.local);
 
-    match cli.command.unwrap_or(Commands::Stdio) {
-        Commands::Stdio => {
-            let service = server.serve(stdio()).await?;
-            service.waiting().await?;
+    let ct = CancellationToken::new();
+    let ct_sig = ct.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            ct_sig.cancel();
+        }
+    });
+
+    match cli.command.unwrap_or(Commands::Stdio { linger_secs: 0 }) {
+        Commands::Stdio { linger_secs } => {
+            run_stdio_auto_broker(data_dir, linger_secs, ct).await?;
         }
         Commands::Serve { http } => {
-            let ct = CancellationToken::new();
-            let ct_sig = ct.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    ct_sig.cancel();
-                }
-            });
-            tracing::info!(addr = %http, data_dir = %data_dir.display(), "serving mindex over Streamable HTTP");
-            serve_http(http, server, ct).await?;
+            run_http_leader(data_dir, http, ct).await?;
+        }
+        Commands::Inspect {
+            prefix,
+            limit,
+            json,
+        } => {
+            run_inspect(&data_dir, prefix.as_deref(), limit, json).await?;
+        }
+        Commands::Export { path } => {
+            run_export(&data_dir, &path).await?;
+        }
+        Commands::Import { path } => {
+            run_import(&data_dir, &path).await?;
+        }
+        Commands::RebuildFts => {
+            run_rebuild_fts(&data_dir).await?;
         }
     }
 
-    store.close().await?;
     Ok(())
 }

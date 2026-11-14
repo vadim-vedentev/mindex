@@ -1,5 +1,6 @@
-//! MCP v2.x (`2026-07-28`) server implementation for Memory Index (`mindex`).
+//! MCP v2.x (`2026-07-28`) server and multi-process UDS auto-broker for Memory Index (`mindex`).
 
+pub mod broker;
 pub mod prompts;
 pub mod resources;
 pub mod server;

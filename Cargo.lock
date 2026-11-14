@@ -1371,6 +1371,7 @@ dependencies = [
 name = "mindex-query"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "mindex-core",
  "mindex-store",
  "serde",
@@ -1386,9 +1387,11 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "dashmap",
+ "futures",
  "mindex-core",
  "postcard",
  "serde",
+ "serde_json",
  "surrealkv",
  "tantivy",
  "tempfile",
