@@ -206,16 +206,14 @@ impl ServerHandler for MindexServer {
 
 /// Builds an Axum [`Router`] mounting the Streamable HTTP `/mcp` service with stateless JSON-RPC support.
 pub fn build_http_router(server: MindexServer, cancellation_token: CancellationToken) -> Router {
-    let mut config = StreamableHttpServerConfig::default().with_cancellation_token(cancellation_token);
+    let mut config =
+        StreamableHttpServerConfig::default().with_cancellation_token(cancellation_token);
     config.legacy_session_mode = false;
     config.json_response = true;
 
     let session_manager = Arc::new(LocalSessionManager::default());
-    let mcp_service = StreamableHttpService::new(
-        move || Ok(server.clone()),
-        session_manager,
-        config,
-    );
+    let mcp_service =
+        StreamableHttpService::new(move || Ok(server.clone()), session_manager, config);
 
     Router::new().nest_service("/mcp", mcp_service)
 }

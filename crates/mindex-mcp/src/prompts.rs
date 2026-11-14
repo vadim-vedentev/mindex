@@ -79,8 +79,10 @@ pub fn get_prompt_by_name(
                  Prioritize active pitfalls, verified decisions, and open tasks; \
                  use `memory_get` only on IDs whose full body or lineage is needed."
             );
-            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
-                .with_description("Bootstrap session context from associative memory index"))
+            Ok(
+                GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                    .with_description("Bootstrap session context from associative memory index"),
+            )
         }
         "mindex_capture_policy" => {
             let ns = arg_str(arguments, "namespace").unwrap_or_else(|| "default".to_owned());
@@ -94,13 +96,14 @@ pub fn get_prompt_by_name(
                  4. Memories are immutable: never rewrite history; use `memory_link` with \
                  `supersedes`, `retracts`, `resolves`, `refines`, `corroborates`, or `contradicts`."
             );
-            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
-                .with_description("Memory capture & epistemic hygiene guidelines"))
+            Ok(
+                GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                    .with_description("Memory capture & epistemic hygiene guidelines"),
+            )
         }
         "mindex_session_wrapup" => {
-            let sid = arg_str(arguments, "session_id").ok_or_else(|| {
-                McpError::invalid_params("session_id argument is required", None)
-            })?;
+            let sid = arg_str(arguments, "session_id")
+                .ok_or_else(|| McpError::invalid_params("session_id argument is required", None))?;
             let git_clause = match arg_str(arguments, "git_oid") {
                 Some(oid) => format!(" Attach GitObject reference oid=\"{oid}\"."),
                 None => String::new(),
@@ -111,9 +114,14 @@ pub fn get_prompt_by_name(
                  and a concise session_digest.{git_clause} Use `memory_link` to `resolves` any \
                  open tasks completed during this session or `supersedes` outdated memories."
             );
-            Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
-                .with_description("Distill session outcomes into linked associative memories"))
+            Ok(
+                GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                    .with_description("Distill session outcomes into linked associative memories"),
+            )
         }
-        other => Err(McpError::invalid_params(format!("unknown prompt: {other}"), None)),
+        other => Err(McpError::invalid_params(
+            format!("unknown prompt: {other}"),
+            None,
+        )),
     }
 }

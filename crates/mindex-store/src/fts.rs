@@ -320,10 +320,8 @@ impl FtsIndex {
 
         let final_query = BooleanQuery::new(clauses);
         let searcher = self.reader.searcher();
-        let top_docs = searcher.search(
-            &final_query,
-            &TopDocs::with_limit(limit).order_by_score(),
-        )?;
+        let top_docs =
+            searcher.search(&final_query, &TopDocs::with_limit(limit).order_by_score())?;
 
         let mut results = Vec::with_capacity(top_docs.len());
         for (score, addr) in top_docs {
@@ -378,7 +376,10 @@ async fn run_batcher_loop(
     let mut shutdown_waiter: Option<oneshot::Sender<()>> = None;
 
     loop {
-        let should_flush = if pending.is_empty() && flush_waiters.is_empty() && shutdown_waiter.is_none() {
+        let should_flush = if pending.is_empty()
+            && flush_waiters.is_empty()
+            && shutdown_waiter.is_none()
+        {
             match rx.recv().await {
                 Some(BatchMsg::Index { generation, item }) => {
                     pending.push((generation, item));
@@ -416,7 +417,8 @@ async fn run_batcher_loop(
                 None => break,
             }
         } else {
-            let timer = tokio::time::sleep(std::time::Duration::from_millis(MICRO_BATCH_TIMEOUT_MS));
+            let timer =
+                tokio::time::sleep(std::time::Duration::from_millis(MICRO_BATCH_TIMEOUT_MS));
             tokio::pin!(timer);
             tokio::select! {
                 msg = rx.recv() => match msg {
@@ -542,7 +544,10 @@ async fn exec_commit_batch(
             let recreated = index
                 .writer_with_num_threads(2, INDEX_WRITER_HEAP_BYTES)
                 .map_err(StoreError::from);
-            (recreated, Err(StoreError::Io(std::io::Error::other(err_str))))
+            (
+                recreated,
+                Err(StoreError::Io(std::io::Error::other(err_str))),
+            )
         }
     }
 }
@@ -587,7 +592,10 @@ async fn exec_rebuild(
             let recreated = index
                 .writer_with_num_threads(2, INDEX_WRITER_HEAP_BYTES)
                 .map_err(StoreError::from);
-            (recreated, Err(StoreError::Io(std::io::Error::other(err_str))))
+            (
+                recreated,
+                Err(StoreError::Io(std::io::Error::other(err_str))),
+            )
         }
     }
 }

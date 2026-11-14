@@ -74,13 +74,11 @@ pub fn read_resource_uri(
             };
             let body = serde_json::to_string_pretty(&detail)
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            return Ok(
-                ReadResourceResult::new(vec![
-                    ResourceContents::text(body, uri).with_mime_type("application/json"),
-                ])
-                .with_ttl_ms(0)
-                .with_cache_scope(CacheScope::Private),
-            );
+            return Ok(ReadResourceResult::new(vec![
+                ResourceContents::text(body, uri).with_mime_type("application/json"),
+            ])
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private));
         }
 
         let id = parse_id(rest)?;
@@ -99,20 +97,18 @@ pub fn read_resource_uri(
         });
         let body = serde_json::to_string_pretty(&payload)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        return Ok(
-            ReadResourceResult::new(vec![
-                ResourceContents::text(body, uri).with_mime_type("application/json"),
-            ])
-            .with_ttl_ms(86_400_000)
-            .with_cache_scope(CacheScope::Private),
-        );
+        return Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(body, uri).with_mime_type("application/json"),
+        ])
+        .with_ttl_ms(86_400_000)
+        .with_cache_scope(CacheScope::Private));
     }
 
     if let Some(rest) = uri.strip_prefix("mindex://namespace/")
         && let Some(domain) = rest.strip_suffix("/recent")
     {
-        let ns = Namespace::parse(domain)
-            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        let ns =
+            Namespace::parse(domain).map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let res = query
             .query(MemoryQuery {
                 namespace: Some(ns),
@@ -127,18 +123,19 @@ pub fn read_resource_uri(
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let body = serde_json::to_string_pretty(&res)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        return Ok(
-            ReadResourceResult::new(vec![
-                ResourceContents::text(body, uri).with_mime_type("application/json"),
-            ])
-            .with_ttl_ms(0)
-            .with_cache_scope(CacheScope::Private),
-        );
+        return Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(body, uri).with_mime_type("application/json"),
+        ])
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private));
     }
 
     if let Some(session_id) = uri.strip_prefix("mindex://session/") {
         if session_id.trim().is_empty() {
-            return Err(McpError::invalid_params("session_id must be non-empty", None));
+            return Err(McpError::invalid_params(
+                "session_id must be non-empty",
+                None,
+            ));
         }
         let res = query
             .query(MemoryQuery {
@@ -156,13 +153,11 @@ pub fn read_resource_uri(
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let body = serde_json::to_string_pretty(&res)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        return Ok(
-            ReadResourceResult::new(vec![
-                ResourceContents::text(body, uri).with_mime_type("application/json"),
-            ])
-            .with_ttl_ms(0)
-            .with_cache_scope(CacheScope::Private),
-        );
+        return Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(body, uri).with_mime_type("application/json"),
+        ])
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private));
     }
 
     if let Some(oid_raw) = uri.strip_prefix("mindex://git/") {
@@ -203,13 +198,11 @@ pub fn read_resource_uri(
             "memories": memories,
         }))
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        return Ok(
-            ReadResourceResult::new(vec![
-                ResourceContents::text(body, uri).with_mime_type("application/json"),
-            ])
-            .with_ttl_ms(0)
-            .with_cache_scope(CacheScope::Private),
-        );
+        return Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(body, uri).with_mime_type("application/json"),
+        ])
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private));
     }
 
     Err(McpError::resource_not_found(

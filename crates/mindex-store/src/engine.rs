@@ -383,8 +383,14 @@ impl MemoryStore {
             // Try direct GitObject prefixes (`commit:`, `branch:`, `diff:`, `tag:`) and plain prefixes.
             let candidate_prefixes = [
                 ref_prefix(Some(RefTarget::KIND_GIT_OBJECT), &needle),
-                ref_prefix(Some(RefTarget::KIND_GIT_OBJECT), &format!("commit:{needle}")),
-                ref_prefix(Some(RefTarget::KIND_GIT_OBJECT), &format!("branch:{needle}")),
+                ref_prefix(
+                    Some(RefTarget::KIND_GIT_OBJECT),
+                    &format!("commit:{needle}"),
+                ),
+                ref_prefix(
+                    Some(RefTarget::KIND_GIT_OBJECT),
+                    &format!("branch:{needle}"),
+                ),
                 ref_prefix(Some(RefTarget::KIND_GIT_OBJECT), &format!("diff:{needle}")),
                 ref_prefix(Some(RefTarget::KIND_SESSION), value_query.trim()),
                 ref_prefix(Some(RefTarget::KIND_FILE_SPAN), value_query.trim()),
@@ -396,13 +402,7 @@ impl MemoryStore {
                     break;
                 }
                 self.collect_ulid_suffix_prefix(
-                    &tx,
-                    &prefix,
-                    19,
-                    "ref",
-                    limit,
-                    &mut seen,
-                    &mut ids,
+                    &tx, &prefix, 19, "ref", limit, &mut seen, &mut ids,
                 )?;
             }
 
@@ -455,7 +455,8 @@ impl MemoryStore {
 
         let scan_cap = limit.saturating_mul(8).max(200);
         for prefix in prefixes {
-            let end = prefix_upper_bound(&prefix).unwrap_or_else(|| vec![crate::keys::PREFIX_NS + 1]);
+            let end =
+                prefix_upper_bound(&prefix).unwrap_or_else(|| vec![crate::keys::PREFIX_NS + 1]);
             let mut iter = tx.range(prefix, end)?;
             iter.seek_last()?;
             while iter.valid() && results.len() < scan_cap {
@@ -466,8 +467,8 @@ impl MemoryStore {
                         .try_into()
                         .map_err(|_| StoreError::CorruptKey("ns_ts"))?;
                     let ts_ms = u64::from_be_bytes(ts_bytes);
-                    let in_range = date_from.is_none_or(|f| ts_ms >= f)
-                        && date_to.is_none_or(|t| ts_ms <= t);
+                    let in_range =
+                        date_from.is_none_or(|f| ts_ms >= f) && date_to.is_none_or(|t| ts_ms <= t);
                     if in_range {
                         let id = decode_ulid_suffix(key, 26, "ns")?;
                         if seen.insert(id) {
@@ -547,14 +548,10 @@ impl MemoryStore {
                 .and_modify(|s| *s = s.max(score))
                 .or_insert(score);
         }
-        for (id, score) in self.hot_delta.search(
-            query,
-            namespace,
-            include_sub_ns,
-            kinds,
-            date_from,
-            date_to,
-        ) {
+        for (id, score) in
+            self.hot_delta
+                .search(query, namespace, include_sub_ns, kinds, date_from, date_to)
+        {
             merged
                 .entry(id)
                 .and_modify(|s| *s = s.max(score))
@@ -763,14 +760,26 @@ fn write_item_to_tx(tx: &mut surrealkv::Transaction, item: &MemoryItem) -> Resul
     let mut dedup_val = [0_u8; 16];
     dedup_val[..8].copy_from_slice(&item.simhash.to_be_bytes());
     dedup_val[8..].copy_from_slice(&item.created_at_ms.to_be_bytes());
-    tx.set(dedup_key(&item.namespace, item.content_hash, item.id), &dedup_val)?;
+    tx.set(
+        dedup_key(&item.namespace, item.content_hash, item.id),
+        &dedup_val,
+    )?;
     Ok(())
 }
 
-fn write_edge_to_tx(tx: &mut surrealkv::Transaction, edge: &EdgeAssertion) -> Result<(), StoreError> {
+fn write_edge_to_tx(
+    tx: &mut surrealkv::Transaction,
+    edge: &EdgeAssertion,
+) -> Result<(), StoreError> {
     let edge_bytes = encode_edge(edge)?;
     tx.set(edge_key(edge.id), edge_bytes)?;
-    tx.set(edge_out_key(edge.from, edge.kind, edge.id), &edge.to.to_bytes())?;
-    tx.set(edge_in_key(edge.to, edge.kind, edge.id), &edge.from.to_bytes())?;
+    tx.set(
+        edge_out_key(edge.from, edge.kind, edge.id),
+        &edge.to.to_bytes(),
+    )?;
+    tx.set(
+        edge_in_key(edge.to, edge.kind, edge.id),
+        &edge.from.to_bytes(),
+    )?;
     Ok(())
 }

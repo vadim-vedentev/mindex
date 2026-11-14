@@ -91,9 +91,10 @@ async fn post_mcp_http(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow!("invalid HTTP status line: {status_line}"))?;
 
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
     let decoded_body = if is_chunked {
         decode_http_chunked(body_raw)?
     } else {
@@ -511,8 +512,12 @@ async fn mcp_v2_2026_streamable_http_discover_tasks_and_mrtr() -> Result<()> {
     let stored = rem["result"]["structuredContent"]["stored"]
         .as_array()
         .ok_or_else(|| anyhow!("missing stored array: {rem}"))?;
-    let id1 = stored[0]["id"].as_str().ok_or_else(|| anyhow!("missing id1"))?;
-    let id2 = stored[1]["id"].as_str().ok_or_else(|| anyhow!("missing id2"))?;
+    let id1 = stored[0]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing id1"))?;
+    let id2 = stored[1]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing id2"))?;
 
     // 3. SEP-2549 resource caching headers: immutable vs graph read.
     let uri_item = format!("mindex://memory/{id1}");
@@ -532,7 +537,10 @@ async fn mcp_v2_2026_streamable_http_discover_tasks_and_mrtr() -> Result<()> {
     )
     .await?;
     assert_eq!(status_item, 200, "unexpected item read status: {res_item}");
-    assert_eq!(res_item["result"]["ttlMs"], 86_400_000, "res_item: {res_item}");
+    assert_eq!(
+        res_item["result"]["ttlMs"], 86_400_000,
+        "res_item: {res_item}"
+    );
     assert_eq!(res_item["result"]["cacheScope"], "private");
 
     let uri_graph = format!("mindex://memory/{id1}/graph");
@@ -551,7 +559,10 @@ async fn mcp_v2_2026_streamable_http_discover_tasks_and_mrtr() -> Result<()> {
         }),
     )
     .await?;
-    assert_eq!(status_graph, 200, "unexpected graph read status: {res_graph}");
+    assert_eq!(
+        status_graph, 200,
+        "unexpected graph read status: {res_graph}"
+    );
     assert_eq!(res_graph["result"]["ttlMs"], 0);
 
     // 4. SEP-2322 MRTR confirmation round-trip on memory_link.
@@ -667,7 +678,10 @@ async fn mcp_v2_2026_streamable_http_discover_tasks_and_mrtr() -> Result<()> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(completed, "SEP-2663 maintenance task did not finish in time");
+    assert!(
+        completed,
+        "SEP-2663 maintenance task did not finish in time"
+    );
 
     ct.cancel();
     http_task.await??;

@@ -19,16 +19,21 @@ async fn send_line(stdin: &mut ChildStdin, msg: &Value) -> Result<()> {
 
 async fn read_line(reader: &mut BufReader<ChildStdout>) -> Result<Value> {
     let mut line = String::new();
-    let n = tokio::time::timeout(std::time::Duration::from_secs(10), reader.read_line(&mut line))
-        .await
-        .map_err(|_| anyhow!("timed out waiting for child stdout line"))??;
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        reader.read_line(&mut line),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out waiting for child stdout line"))??;
     if n == 0 {
         return Err(anyhow!("unexpected EOF from child process stdout"));
     }
     Ok(serde_json::from_str(line.trim())?)
 }
 
-fn spawn_stdio_child(data_dir: &std::path::Path) -> Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
+fn spawn_stdio_child(
+    data_dir: &std::path::Path,
+) -> Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
     let mut child = Command::new(mindex_bin())
         .arg("--data-dir")
         .arg(data_dir)
@@ -300,7 +305,10 @@ async fn leader_handoff_preserves_running_follower_session() -> Result<()> {
     )
     .await?;
     let rem_b = read_line(&mut reader_b).await?;
-    assert_eq!(rem_b["result"]["isError"], false, "post-handoff write failed: {rem_b}");
+    assert_eq!(
+        rem_b["result"]["isError"], false,
+        "post-handoff write failed: {rem_b}"
+    );
 
     send_line(
         &mut stdin_b,
@@ -316,7 +324,10 @@ async fn leader_handoff_preserves_running_follower_session() -> Result<()> {
     )
     .await?;
     let ns_b = read_line(&mut reader_b).await?;
-    assert_eq!(ns_b["result"]["structuredContent"]["namespaces"][0]["total_items"], 2);
+    assert_eq!(
+        ns_b["result"]["structuredContent"]["namespaces"][0]["total_items"],
+        2
+    );
 
     drop(stdin_b);
     let status_b = tokio::time::timeout(std::time::Duration::from_secs(10), child_b.wait())

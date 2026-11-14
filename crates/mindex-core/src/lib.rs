@@ -5,12 +5,10 @@ pub mod error;
 pub mod guardrails;
 pub mod types;
 
-pub use epistemic::{
-    CompactEdge, EdgeAssertion, EdgeKind, EffectiveState, fold_effective_state,
-};
+pub use epistemic::{CompactEdge, EdgeAssertion, EdgeKind, EffectiveState, fold_effective_state};
 pub use error::CoreError;
 pub use guardrails::{
-    MAX_BODY_BYTES, MAX_REFERENCES, MAX_SUMMARY_BYTES, MAX_TAGS, MAX_TAG_BYTES, MemoryDraft,
+    MAX_BODY_BYTES, MAX_REFERENCES, MAX_SUMMARY_BYTES, MAX_TAG_BYTES, MAX_TAGS, MemoryDraft,
     RelationDraft, SOFT_BODY_BYTES, build_edge_assertion, compute_content_hash, compute_simhash,
     estimate_tokens, hamming_distance, scan_secrets, validate_and_build,
 };

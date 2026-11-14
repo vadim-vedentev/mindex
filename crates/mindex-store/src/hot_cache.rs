@@ -248,7 +248,9 @@ impl HotGraphCache {
         let counters = self.ns_stats.entry(item.namespace.clone()).or_default();
         counters.total_items.fetch_add(1, Ordering::Relaxed);
         counters.bump_state(&initial_state, 1);
-        let _ = counters.last_created_ms.fetch_max(item.created_at_ms, Ordering::Relaxed);
+        let _ = counters
+            .last_created_ms
+            .fetch_max(item.created_at_ms, Ordering::Relaxed);
     }
 
     /// Inserts an immutable `EdgeAssertion` into outbound/inbound adjacency and updates `EffectiveState`.
@@ -473,8 +475,7 @@ impl HotDeltaBuffer {
 
     pub fn evict_up_to(&self, committed_gen: u64) {
         self.committed_gen.store(Arc::new(committed_gen));
-        self.docs
-            .retain(|_, doc| doc.generation > committed_gen);
+        self.docs.retain(|_, doc| doc.generation > committed_gen);
     }
 
     #[must_use]

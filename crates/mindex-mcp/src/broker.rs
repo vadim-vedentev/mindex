@@ -151,7 +151,8 @@ pub async fn run_stdio_auto_broker(
     linger_secs: u64,
     external_shutdown: CancellationToken,
 ) -> Result<()> {
-    let (_lease_opt, stream_pair) = acquire_or_connect(&data_dir, external_shutdown.clone()).await?;
+    let (_lease_opt, stream_pair) =
+        acquire_or_connect(&data_dir, external_shutdown.clone()).await?;
 
     match stream_pair {
         BrokerConnection::Leader {

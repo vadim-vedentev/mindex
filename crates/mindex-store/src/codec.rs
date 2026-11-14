@@ -159,7 +159,11 @@ pub fn encode_item(item: &MemoryItem) -> Result<Vec<u8>, StoreError> {
         kind: item.kind,
         summary: Cow::Borrowed(item.summary.as_str()),
         body: Cow::Borrowed(item.body.as_str()),
-        tags: item.tags.iter().map(|t| Cow::Borrowed(t.as_str())).collect(),
+        tags: item
+            .tags
+            .iter()
+            .map(|t| Cow::Borrowed(t.as_str()))
+            .collect(),
         references: item.references.iter().map(WireRefTarget::from).collect(),
         source: WireCaptureSource {
             agent: item.source.agent.as_deref().map(Cow::Borrowed),

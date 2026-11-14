@@ -1,6 +1,8 @@
 use crate::epistemic::{EdgeAssertion, EdgeKind};
 use crate::error::CoreError;
-use crate::types::{CaptureMode, CaptureSource, MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget};
+use crate::types::{
+    CaptureMode, CaptureSource, MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget,
+};
 use regex::Regex;
 use std::sync::LazyLock;
 use xxhash_rust::xxh3::xxh3_64;
@@ -36,8 +38,14 @@ pub struct RelationDraft {
 static SECRET_RULES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     let patterns: &[(&'static str, &str)] = &[
         ("pem_private_key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-        ("sk_api_key", r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
-        ("github_pat", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+        (
+            "sk_api_key",
+            r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b",
+        ),
+        (
+            "github_pat",
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
+        ),
         ("github_fine_pat", r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
         ("aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
         ("slack_token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
@@ -69,7 +77,9 @@ pub const fn estimate_tokens(bytes: usize) -> usize {
 }
 
 /// Validates and builds a canonical readonly `MemoryItem` and its initial `EdgeAssertion`s.
-pub fn validate_and_build(draft: MemoryDraft) -> Result<(MemoryItem, Vec<EdgeAssertion>), CoreError> {
+pub fn validate_and_build(
+    draft: MemoryDraft,
+) -> Result<(MemoryItem, Vec<EdgeAssertion>), CoreError> {
     let id = MemoryId::new();
     let created_at_ms = id.timestamp_ms();
     let namespace = Namespace::parse(&draft.namespace)?;
@@ -137,13 +147,23 @@ pub fn validate_and_build(draft: MemoryDraft) -> Result<(MemoryItem, Vec<EdgeAss
     }
 
     // Automatically link originating session reference if session_id is present and not yet listed.
-    if let Some(sid) = draft.source.session_id.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(sid) = draft
+        .source
+        .session_id
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         let has_session_ref = references
             .iter()
             .any(|r| matches!(r, RefTarget::Session { session_id, .. } if session_id == sid));
         if !has_session_ref && references.len() < MAX_REFERENCES {
             references.push(RefTarget::Session {
-                agent: draft.source.agent.as_ref().map(|a| a.trim().to_ascii_lowercase()),
+                agent: draft
+                    .source
+                    .agent
+                    .as_ref()
+                    .map(|a| a.trim().to_ascii_lowercase()),
                 session_id: sid.to_owned(),
                 step: None,
             });

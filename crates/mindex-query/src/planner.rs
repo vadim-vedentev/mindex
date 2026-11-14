@@ -51,10 +51,7 @@ impl QueryEngine {
             .unwrap_or_else(|| Utc::now().timestamp_millis().max(0) as u64);
 
         let mut signals: HashMap<MemoryId, CandidateSignal> = HashMap::new();
-        let has_lexical = q
-            .query
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
+        let has_lexical = q.query.as_deref().is_some_and(|s| !s.trim().is_empty());
 
         // Stage 1: Seed Candidate Generation
         if let Some(ref query_text) = q.query
@@ -482,10 +479,8 @@ impl QueryEngine {
         depth: u8,
         as_of_ms: Option<u64>,
     ) {
-        let mut frontier: Vec<(MemoryId, f32)> = signals
-            .iter()
-            .map(|(id, s)| (*id, s.activation))
-            .collect();
+        let mut frontier: Vec<(MemoryId, f32)> =
+            signals.iter().map(|(id, s)| (*id, s.activation)).collect();
         frontier.sort_by(|a, b| b.1.total_cmp(&a.1));
         frontier.truncate(64);
 
@@ -528,9 +523,8 @@ impl QueryEngine {
                 }
 
                 // Shared external-reference associative bridges
-                for (peer, ref_target) in self
-                    .store
-                    .shared_reference_peers(u, MAX_REF_PEERS_PER_REF)
+                for (peer, ref_target) in
+                    self.store.shared_reference_peers(u, MAX_REF_PEERS_PER_REF)
                 {
                     if let Some(meta) = self.store.node_meta(peer)
                         && as_of_ms.is_some_and(|c| meta.created_at_ms > c)
@@ -596,18 +590,17 @@ impl QueryEngine {
             }
             let state = self.store.effective_state(id, q.as_of_ms);
 
-            let (target_id, replaced_from) = if q.follow_supersedes
-                && matches!(state, EffectiveState::Superseded { .. })
-            {
-                let head = self.walk_supersedes_head(id, q.as_of_ms);
-                if head != id {
-                    (head, Some(id))
+            let (target_id, replaced_from) =
+                if q.follow_supersedes && matches!(state, EffectiveState::Superseded { .. }) {
+                    let head = self.walk_supersedes_head(id, q.as_of_ms);
+                    if head != id {
+                        (head, Some(id))
+                    } else {
+                        (id, None)
+                    }
                 } else {
                     (id, None)
-                }
-            } else {
-                (id, None)
-            };
+                };
 
             let Some(target_meta) = self.store.node_meta(target_id) else {
                 continue;
@@ -619,7 +612,9 @@ impl QueryEngine {
             // When expanding from `seed_id`, allow associative neighbors even across namespaces
             // unless explicit filters restrict them; always keep direct `seed_id` filter check lenient.
             let is_seed = q.seed_id == Some(target_id);
-            if !is_seed && q.seed_id.is_none() && !self.matches_non_ref_filters(&target_meta, q, false)
+            if !is_seed
+                && q.seed_id.is_none()
+                && !self.matches_non_ref_filters(&target_meta, q, false)
             {
                 continue;
             }
@@ -722,11 +717,7 @@ impl QueryEngine {
         curr
     }
 
-    fn collect_supersession_history(
-        &self,
-        head: MemoryId,
-        as_of_ms: Option<u64>,
-    ) -> Vec<MemoryId> {
+    fn collect_supersession_history(&self, head: MemoryId, as_of_ms: Option<u64>) -> Vec<MemoryId> {
         let mut chain = vec![head];
         let mut visited = HashSet::new();
         visited.insert(head);
@@ -736,8 +727,7 @@ impl QueryEngine {
             let prev = out_edges
                 .iter()
                 .filter(|e| {
-                    e.kind == EdgeKind::Supersedes
-                        && as_of_ms.is_none_or(|c| e.created_at_ms <= c)
+                    e.kind == EdgeKind::Supersedes && as_of_ms.is_none_or(|c| e.created_at_ms <= c)
                 })
                 .map(|e| e.peer)
                 .find(|p| visited.insert(*p));

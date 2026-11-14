@@ -183,14 +183,21 @@ async fn supersession_resolution_time_travel_and_token_budget() -> Result<(), Bo
     })?;
     assert_eq!(historical.hits.len(), 1);
     assert_eq!(historical.hits[0].card.id, old_cfg.item.id);
-    assert_eq!(historical.hits[0].card.effective_state, EffectiveState::Active);
+    assert_eq!(
+        historical.hits[0].card.effective_state,
+        EffectiveState::Active
+    );
 
     // Token-budget packing test
     for idx in 0..8 {
         store
             .remember(MemoryDraft {
-                summary: Some(format!("Packing test card number {idx} with extra summary words")),
-                body: Some("Detailed body content that should only load when detail=Full".to_owned()),
+                summary: Some(format!(
+                    "Packing test card number {idx} with extra summary words"
+                )),
+                body: Some(
+                    "Detailed body content that should only load when detail=Full".to_owned(),
+                ),
                 namespace: "pack".to_owned(),
                 kind: MemoryKind::Fact,
                 tags: vec!["pack".to_owned()],

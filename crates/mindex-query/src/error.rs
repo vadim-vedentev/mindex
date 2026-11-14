@@ -11,6 +11,8 @@ pub enum QueryError {
     #[error(transparent)]
     Store(#[from] StoreError),
 
-    #[error("invalid date expression '{0}'; expected RFC-3339, YYYY-MM-DD, epoch ms, or -Nd/-Nh/-Nm")]
+    #[error(
+        "invalid date expression '{0}'; expected RFC-3339, YYYY-MM-DD, epoch ms, or -Nd/-Nh/-Nm"
+    )]
     InvalidDate(String),
 }

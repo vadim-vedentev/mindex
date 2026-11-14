@@ -15,7 +15,9 @@ async fn read_your_writes_and_tantivy_flush() -> Result<(), Box<dyn Error>> {
     let outcome = store
         .remember(MemoryDraft {
             summary: Some("Tokenize snake_case and CamelCase identifiers".to_owned()),
-            body: Some("Use CodeIdentTokenizer so TreeBuilder matches tree and builder.".to_owned()),
+            body: Some(
+                "Use CodeIdentTokenizer so TreeBuilder matches tree and builder.".to_owned(),
+            ),
             namespace: "repo/mindex/fts".to_owned(),
             kind: MemoryKind::Decision,
             tags: vec!["tantivy".to_owned(), "search".to_owned()],

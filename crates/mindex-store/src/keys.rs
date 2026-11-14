@@ -23,12 +23,18 @@ pub fn mem_key(id: MemoryId) -> Vec<u8> {
     buf
 }
 
-pub fn decode_ulid_suffix(key: &[u8], expected_min_len: usize, label: &'static str) -> Result<MemoryId, StoreError> {
+pub fn decode_ulid_suffix(
+    key: &[u8],
+    expected_min_len: usize,
+    label: &'static str,
+) -> Result<MemoryId, StoreError> {
     if key.len() < expected_min_len {
         return Err(StoreError::CorruptKey(label));
     }
     let slice = &key[key.len() - 16..];
-    let bytes: [u8; 16] = slice.try_into().map_err(|_| StoreError::CorruptKey(label))?;
+    let bytes: [u8; 16] = slice
+        .try_into()
+        .map_err(|_| StoreError::CorruptKey(label))?;
     Ok(MemoryId::from_bytes(bytes))
 }
 

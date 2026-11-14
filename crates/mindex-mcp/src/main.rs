@@ -3,10 +3,10 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mindex_core::Namespace;
+use mindex_mcp::DEFAULT_HTTP_ADDR;
 use mindex_mcp::broker::{
     call_tool_over_uds, run_http_leader, run_stdio_auto_broker, try_acquire_leader_lock,
 };
-use mindex_mcp::DEFAULT_HTTP_ADDR;
 use mindex_query::{DetailLevel, MemoryQuery, QueryEngine, StatusFilter};
 use mindex_store::{MemoryStore, StoreConfig};
 use serde_json::{Value, json};
@@ -16,7 +16,11 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "mindex", version, about = "Local Associative Memory Index MCP server")]
+#[command(
+    name = "mindex",
+    version,
+    about = "Local Associative Memory Index MCP server"
+)]
 struct Cli {
     /// Directory storing SurrealKV & Tantivy files (defaults to .mindex or XDG local data dir / mindex).
     #[arg(long, env = "MINDEX_DATA_DIR", global = true)]
@@ -53,13 +57,9 @@ enum Commands {
         json: bool,
     },
     /// Export all immutable memories and edges to JSONL.
-    Export {
-        path: PathBuf,
-    },
+    Export { path: PathBuf },
     /// Import memories and edges from a JSONL snapshot.
-    Import {
-        path: PathBuf,
-    },
+    Import { path: PathBuf },
     /// Rebuild the Tantivy full-text index from persisted SurrealKV records.
     RebuildFts,
 }
@@ -77,9 +77,15 @@ fn resolve_data_dir(explicit: Option<PathBuf>, local: bool) -> PathBuf {
         .join("mindex")
 }
 
-async fn run_inspect(data_dir: &Path, prefix: Option<&str>, limit: usize, as_json: bool) -> Result<()> {
+async fn run_inspect(
+    data_dir: &Path,
+    prefix: Option<&str>,
+    limit: usize,
+    as_json: bool,
+) -> Result<()> {
     let payload: Value = if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
-        let store = std::sync::Arc::new(MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?);
+        let store =
+            std::sync::Arc::new(MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?);
         let query = QueryEngine::new(std::sync::Arc::clone(&store));
         let parsed_ns = prefix.map(Namespace::parse).transpose()?;
         let stats = store.stats();
@@ -102,13 +108,10 @@ async fn run_inspect(data_dir: &Path, prefix: Option<&str>, limit: usize, as_jso
             "recent": recent.hits,
         })
     } else {
-        let stats = call_tool_over_uds(data_dir, "memory_maintain", json!({ "action": "stats" })).await?;
-        let namespaces = call_tool_over_uds(
-            data_dir,
-            "memory_namespaces",
-            json!({ "prefix": prefix }),
-        )
-        .await?;
+        let stats =
+            call_tool_over_uds(data_dir, "memory_maintain", json!({ "action": "stats" })).await?;
+        let namespaces =
+            call_tool_over_uds(data_dir, "memory_namespaces", json!({ "prefix": prefix })).await?;
         let recent = call_tool_over_uds(
             data_dir,
             "memory_query",

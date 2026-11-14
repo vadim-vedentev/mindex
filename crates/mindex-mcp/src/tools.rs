@@ -10,9 +10,9 @@ use mindex_store::MemoryStore;
 use rmcp::{
     ErrorData as McpError,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, CreateTaskResult,
-        ElicitRequest, ElicitRequestParams, ElicitationSchema, InputRequest, InputRequiredResult,
-        InputResponses, JsonObject, MetaObject, RequestMetaObject, Tool, ToolAnnotations,
+        CallToolRequestParams, CallToolResponse, CallToolResult, CreateTaskResult, ElicitRequest,
+        ElicitRequestParams, ElicitationSchema, InputRequest, InputRequiredResult, InputResponses,
+        JsonObject, MetaObject, RequestMetaObject, Tool, ToolAnnotations,
     },
     schemars::{JsonSchema, generate::SchemaSettings},
     task_manager::{TaskExit, TaskManager, TaskOptions},
@@ -471,7 +471,8 @@ fn default_limit() -> usize {
 }
 
 fn parse_memory_id(raw: &str) -> Result<MemoryId, McpError> {
-    MemoryId::from_str(raw).map_err(|_| McpError::invalid_params(format!("invalid memory id: {raw}"), None))
+    MemoryId::from_str(raw)
+        .map_err(|_| McpError::invalid_params(format!("invalid memory id: {raw}"), None))
 }
 
 fn tool_schema<T: JsonSchema>() -> Arc<JsonObject> {
@@ -505,7 +506,11 @@ fn extract_session_id(explicit: Option<&str>, meta: Option<&RequestMetaObject>) 
         return Some(s.to_owned());
     }
     let meta = meta?;
-    for key in ["sessionId", "session_id", "io.modelcontextprotocol/sessionId"] {
+    for key in [
+        "sessionId",
+        "session_id",
+        "io.modelcontextprotocol/sessionId",
+    ] {
         if let Some(val) = meta.0.get(key).and_then(Value::as_str) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
@@ -516,7 +521,9 @@ fn extract_session_id(explicit: Option<&str>, meta: Option<&RequestMetaObject>) 
     None
 }
 
-fn decode_args<T: for<'de> Deserialize<'de>>(params: &CallToolRequestParams) -> Result<T, McpError> {
+fn decode_args<T: for<'de> Deserialize<'de>>(
+    params: &CallToolRequestParams,
+) -> Result<T, McpError> {
     let map = params.arguments.clone().unwrap_or_default();
     serde_json::from_value(Value::Object(map))
         .map_err(|err| McpError::invalid_params(format!("invalid tool arguments: {err}"), None))
@@ -616,10 +623,11 @@ pub async fn dispatch_tool(
         "memory_link" => handle_link(store, params).await,
         "memory_context" => handle_context(query, params).map(Into::into),
         "memory_namespaces" => handle_namespaces(store, params).map(Into::into),
-        "memory_maintain" => {
-            handle_maintain(store, tasks, client_supports_tasks, params).await
-        }
-        other => Err(McpError::invalid_params(format!("unknown tool: {other}"), None)),
+        "memory_maintain" => handle_maintain(store, tasks, client_supports_tasks, params).await,
+        other => Err(McpError::invalid_params(
+            format!("unknown tool: {other}"),
+            None,
+        )),
     }
 }
 
@@ -639,7 +647,10 @@ async fn handle_remember(
 
     let mode: CaptureMode = args.capture_mode.unwrap_or_default().into();
     let top_session = extract_session_id(args.session_id.as_deref(), params.meta.as_ref());
-    let top_agent = args.agent.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let top_agent = args
+        .agent
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let mut drafts = Vec::with_capacity(raw_items.len());
     for item in raw_items {
@@ -647,9 +658,7 @@ async fn handle_remember(
         for r in item.references {
             refs.push(RefTarget::try_from(r)?);
         }
-        let has_session_ref = refs
-            .iter()
-            .any(|r| matches!(r, RefTarget::Session { .. }));
+        let has_session_ref = refs.iter().any(|r| matches!(r, RefTarget::Session { .. }));
         if !has_session_ref
             && refs.len() < MAX_REFERENCES
             && let Some(sid) = &top_session
@@ -720,7 +729,10 @@ async fn handle_remember(
     }
 }
 
-fn handle_get(query: &Arc<QueryEngine>, params: CallToolRequestParams) -> Result<CallToolResult, McpError> {
+fn handle_get(
+    query: &Arc<QueryEngine>,
+    params: CallToolRequestParams,
+) -> Result<CallToolResult, McpError> {
     let args: GetArgs = decode_args(&params)?;
     let raw_ids = args.ids.into_vec();
     if raw_ids.is_empty() {
@@ -767,7 +779,10 @@ fn handle_get(query: &Arc<QueryEngine>, params: CallToolRequestParams) -> Result
     })))
 }
 
-fn handle_query(query: &Arc<QueryEngine>, params: CallToolRequestParams) -> Result<CallToolResult, McpError> {
+fn handle_query(
+    query: &Arc<QueryEngine>,
+    params: CallToolRequestParams,
+) -> Result<CallToolResult, McpError> {
     let args: QueryArgs = decode_args(&params)?;
 
     let seed_id = match args.seed_id.as_deref() {
@@ -775,9 +790,9 @@ fn handle_query(query: &Arc<QueryEngine>, params: CallToolRequestParams) -> Resu
         None => None,
     };
     let namespace = match args.namespace.as_deref() {
-        Some(raw) => Some(
-            Namespace::parse(raw).map_err(|e| McpError::invalid_params(e.to_string(), None))?,
-        ),
+        Some(raw) => {
+            Some(Namespace::parse(raw).map_err(|e| McpError::invalid_params(e.to_string(), None))?)
+        }
         None => None,
     };
     let date_from_ms = match args.date_from.as_deref() {
@@ -829,8 +844,8 @@ fn handle_query(query: &Arc<QueryEngine>, params: CallToolRequestParams) -> Resu
     let result = query
         .query(q)
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-    let val = serde_json::to_value(result)
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    let val =
+        serde_json::to_value(result).map_err(|e| McpError::internal_error(e.to_string(), None))?;
     Ok(CallToolResult::structured(val).with_meta(Some(cache_meta(0, "private"))))
 }
 
@@ -960,12 +975,15 @@ async fn handle_link(
     }
 }
 
-fn handle_context(query: &Arc<QueryEngine>, params: CallToolRequestParams) -> Result<CallToolResult, McpError> {
+fn handle_context(
+    query: &Arc<QueryEngine>,
+    params: CallToolRequestParams,
+) -> Result<CallToolResult, McpError> {
     let args: ContextArgs = decode_args(&params)?;
     let namespace = match args.namespace.as_deref() {
-        Some(raw) => Some(
-            Namespace::parse(raw).map_err(|e| McpError::invalid_params(e.to_string(), None))?,
-        ),
+        Some(raw) => {
+            Some(Namespace::parse(raw).map_err(|e| McpError::invalid_params(e.to_string(), None))?)
+        }
         None => None,
     };
     let session_id = extract_session_id(args.session_id.as_deref(), params.meta.as_ref());
@@ -981,8 +999,8 @@ fn handle_context(query: &Arc<QueryEngine>, params: CallToolRequestParams) -> Re
         })
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
-    let val = serde_json::to_value(res)
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    let val =
+        serde_json::to_value(res).map_err(|e| McpError::internal_error(e.to_string(), None))?;
     Ok(CallToolResult::structured(val).with_meta(Some(cache_meta(0, "private"))))
 }
 
@@ -992,9 +1010,9 @@ fn handle_namespaces(
 ) -> Result<CallToolResult, McpError> {
     let args: NamespacesArgs = decode_args(&params)?;
     let prefix = match args.prefix.as_deref() {
-        Some(raw) => Some(
-            Namespace::parse(raw).map_err(|e| McpError::invalid_params(e.to_string(), None))?,
-        ),
+        Some(raw) => {
+            Some(Namespace::parse(raw).map_err(|e| McpError::invalid_params(e.to_string(), None))?)
+        }
         None => None,
     };
     let list = store.namespace_stats(prefix.as_ref());
@@ -1056,13 +1074,15 @@ async fn run_maintain_action(
             let mut secret_flags = Vec::new();
             let mut missing_edge_peers = Vec::new();
             for (item, _) in &items {
-                if let Err(err) = scan_secrets(&item.summary).and_then(|()| scan_secrets(&item.body))
+                if let Err(err) =
+                    scan_secrets(&item.summary).and_then(|()| scan_secrets(&item.body))
                 {
                     secret_flags.push(json!({ "id": item.id, "rule": err.to_string() }));
                 }
                 for edge in store.edges_out(item.id).iter() {
                     if !store.hot_graph().contains(edge.peer) {
-                        missing_edge_peers.push(json!({ "from": item.id, "missing_to": edge.peer }));
+                        missing_edge_peers
+                            .push(json!({ "from": item.id, "missing_to": edge.peer }));
                     }
                 }
             }

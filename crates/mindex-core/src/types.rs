@@ -118,9 +118,13 @@ impl Namespace {
         }
         for seg in normalized.split('/') {
             if seg.is_empty()
-                || !seg
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-' || b == b'.')
+                || !seg.bytes().all(|b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || b == b'_'
+                        || b == b'-'
+                        || b == b'.'
+                })
             {
                 return Err(CoreError::InvalidNamespace(raw.to_owned()));
             }
@@ -297,7 +301,9 @@ impl RefTarget {
                 let repo_norm = repo
                     .map(|r| r.trim().to_ascii_lowercase())
                     .filter(|r| !r.is_empty());
-                let path_norm = path.map(|p| normalize_posix_path(&p)).filter(|p| !p.is_empty());
+                let path_norm = path
+                    .map(|p| normalize_posix_path(&p))
+                    .filter(|p| !p.is_empty());
                 Ok(Self::GitObject {
                     repo: repo_norm,
                     kind,
