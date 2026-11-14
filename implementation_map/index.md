@@ -62,4 +62,4 @@ mindex/
 - [x] **Phase 3 — Associative Query & Ranking (`mindex-query`):** Unified `MemoryQuery` planner, multi-hop spreading activation, `follow_supersedes`, `as_of` time travel, hybrid ranking, greedy `max_tokens` packer + unit/integration tests.
 - [x] **Phase 4 — MCP v2.x Server Surface (`mindex-mcp`):** `rmcp 3.10+` `ServerHandler`, `server/discover` & `initialize`, 7 tools, 5 resources, 3 prompts, `_meta` cache hints, Tasks/MRTR + protocol tests.
 - [x] **Phase 5 — Multi-Process Auto-Broker & CLI:** `mindex.lock` + `mindex.sock` UDS leader election & proxy, Streamable HTTP + `stdio` + CLI admin commands + multi-process concurrency stress test.
-- [ ] **Phase 6 — Benchmarks, Hardening & Docs:** Parallel read/write throughput benchmarks, clippy clean pass, README / client setup docs.
+- [x] **Phase 6 — Benchmarks, Hardening & Docs:** Parallel read/write throughput benchmarks, clippy clean pass, README / client setup docs.
