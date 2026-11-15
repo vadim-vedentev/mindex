@@ -15,4 +15,7 @@ pub enum QueryError {
         "invalid date expression '{0}'; expected RFC-3339, YYYY-MM-DD, epoch ms, or -Nd/-Nh/-Nm"
     )]
     InvalidDate(String),
+
+    #[error("invalid pagination cursor '{0}'")]
+    InvalidCursor(String),
 }

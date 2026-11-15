@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// Filter governing which `EffectiveState` variants appear in query results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StatusFilter {
     #[default]
@@ -18,6 +19,7 @@ pub enum StatusFilter {
 
 /// Controls how much payload each hit carries to protect agent context windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DetailLevel {
     #[default]
@@ -52,6 +54,7 @@ pub struct MemoryQuery {
     pub detail: DetailLevel,
     pub limit: usize,
     pub max_tokens: Option<usize>,
+    pub cursor: Option<String>,
 }
 
 impl Default for MemoryQuery {
@@ -73,6 +76,7 @@ impl Default for MemoryQuery {
             detail: DetailLevel::Cards,
             limit: 10,
             max_tokens: Some(2000),
+            cursor: None,
         }
     }
 }
@@ -97,6 +101,8 @@ pub struct QueryResult {
     pub total_candidates: usize,
     pub estimated_tokens: usize,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Full memory detail returned by `memory_get`.

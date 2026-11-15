@@ -4,11 +4,13 @@ use crate::types::{
 };
 use chrono::Utc;
 use mindex_core::{
-    EdgeKind, EffectiveState, MemoryCard, MemoryId, MemoryItem, MemoryKind, RefTarget,
-    estimate_tokens,
+    EdgeAssertion, EdgeKind, EffectiveState, MemoryCard, MemoryId, MemoryItem, MemoryKind,
+    RefTarget, estimate_tokens,
 };
 use mindex_store::{CompactNodeMeta, MemoryStore};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::str::FromStr;
 use std::sync::Arc;
 
 const HOP_DECAY: f32 = 0.55;
@@ -44,10 +46,14 @@ impl QueryEngine {
 
     /// Executes keyword, ID-seeded, reference, date, and namespace associative recall.
     pub fn query(&self, q: MemoryQuery) -> Result<QueryResult, QueryError> {
+        let cursor_bound = q.cursor.as_deref().map(decode_cursor).transpose()?;
+
         let limit = q.limit.clamp(1, 50);
         let seed_cap = (limit * 6).max(60);
-        let now_ms = q
-            .as_of_ms
+        let now_ms = cursor_bound
+            .as_ref()
+            .map(|(_, _, c_now)| *c_now)
+            .or(q.as_of_ms)
             .unwrap_or_else(|| Utc::now().timestamp_millis().max(0) as u64);
 
         let mut signals: HashMap<MemoryId, CandidateSignal> = HashMap::new();
@@ -57,14 +63,21 @@ impl QueryEngine {
         if let Some(ref query_text) = q.query
             && !query_text.trim().is_empty()
         {
+            let tag_filter = (!q.tags.is_empty()).then_some(q.tags.as_slice());
+            let lex_cap = if q.reference.is_some() {
+                (seed_cap * 16).max(1000)
+            } else {
+                seed_cap
+            };
             let lex_hits = self.store.search_lexical(
                 query_text,
                 q.namespace.as_ref(),
                 q.include_sub_namespaces,
                 q.kinds.as_deref(),
+                tag_filter,
                 q.date_from_ms,
                 q.date_to_ms,
-                seed_cap,
+                lex_cap,
             )?;
             for (id, raw_score) in lex_hits {
                 let norm = raw_score / (raw_score + 2.0);
@@ -83,7 +96,7 @@ impl QueryEngine {
             entry.reasons.push("seed_id".to_owned());
         }
 
-        // Pure filtered seeds when no lexical query is given (or narrow with reference/tag when given).
+        // Pure filtered seeds when no lexical query is given, or filter lexical seeds by reference.
         if !has_lexical && q.seed_id.is_none() {
             let filter_ids = self.collect_filtered_seeds(&q, seed_cap)?;
             for (idx, id) in filter_ids.into_iter().enumerate() {
@@ -91,21 +104,62 @@ impl QueryEngine {
                 let entry = signals.entry(id).or_default();
                 entry.activation = entry.activation.max(base);
             }
-        } else if has_lexical {
-            // If reference or tags are also specified alongside lexical query, verify/boost matching ref seeds.
-            if let Some(ref ref_q) = q.reference {
-                let ref_ids: HashSet<MemoryId> = self
-                    .store
-                    .scan_by_reference(ref_q.kind, &ref_q.value, seed_cap)?
+        } else if has_lexical && let Some(ref ref_q) = q.reference {
+            let ref_ids = self.store.scan_by_reference(
+                ref_q.kind,
+                &ref_q.value,
+                (seed_cap * 16).max(1000),
+            )?;
+            let ref_set: HashSet<MemoryId> = ref_ids.iter().copied().collect();
+            signals.retain(|id, _| q.seed_id == Some(*id) || ref_set.contains(id));
+
+            // If global lexical top-K was flooded by non-reference docs, evaluate remaining ref_ids directly.
+            if signals.len() < limit
+                && let Some(ref query_text) = q.query
+            {
+                let q_tokens: HashSet<String> = mindex_core::tokenize_code_ident(query_text)
                     .into_iter()
                     .collect();
-                signals.retain(|id, _| ref_ids.contains(id));
-                for id in ref_ids {
-                    if let Some(meta) = self.store.node_meta(id)
-                        && self.matches_non_ref_filters(&meta, &q, true)
-                    {
-                        signals.entry(id).or_default().activation =
-                            signals.get(&id).map_or(0.45, |s| s.activation);
+                if !q_tokens.is_empty() {
+                    let missing: Vec<MemoryId> = ref_ids
+                        .into_iter()
+                        .filter(|id| {
+                            !signals.contains_key(id)
+                                && self
+                                    .store
+                                    .node_meta(*id)
+                                    .is_some_and(|m| self.matches_non_ref_filters(&m, &q, false))
+                        })
+                        .take(500)
+                        .collect();
+                    if !missing.is_empty() {
+                        for (item, _) in self.store.get_many(&missing)? {
+                            let summary_hits = mindex_core::tokenize_code_ident(&item.summary)
+                                .into_iter()
+                                .filter(|t| q_tokens.contains(t))
+                                .collect::<HashSet<_>>()
+                                .len();
+                            let body_hits = mindex_core::tokenize_code_ident(&item.body)
+                                .into_iter()
+                                .filter(|t| q_tokens.contains(t))
+                                .collect::<HashSet<_>>()
+                                .len();
+                            let tag_hits = item
+                                .tags
+                                .iter()
+                                .filter(|t| q_tokens.contains(&t.to_ascii_lowercase()))
+                                .count();
+                            let weighted = (summary_hits as f32) * 2.5
+                                + (tag_hits as f32) * 1.5
+                                + (body_hits as f32);
+                            if weighted > 0.0 {
+                                let norm = weighted / (weighted + 2.0);
+                                let entry = signals.entry(item.id).or_default();
+                                entry.bm25_raw = entry.bm25_raw.max(weighted);
+                                entry.bm25_norm = entry.bm25_norm.max(norm);
+                                entry.activation = entry.activation.max(norm);
+                            }
+                        }
                     }
                 }
             }
@@ -141,55 +195,109 @@ impl QueryEngine {
 
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
 
-        // Stage 5: Fetch MVCC Payloads & Context-Window Greedy Token Packing
-        let fetch_ids: Vec<MemoryId> = ranked
-            .iter()
-            .take(limit * 2)
-            .map(|(id, _, _)| *id)
-            .collect();
-        let fetched = self.store.get_many(&fetch_ids)?;
-        let item_map: HashMap<MemoryId, (MemoryItem, EffectiveState)> = fetched
-            .into_iter()
-            .map(|(item, _)| {
-                let state = self.store.effective_state(item.id, q.as_of_ms);
-                (item.id, (item, state))
-            })
-            .collect();
+        if let Some((c_score, c_id, _)) = cursor_bound {
+            ranked.retain(|(id, score, _)| {
+                matches!(score.total_cmp(&c_score), Ordering::Less)
+                    || (matches!(score.total_cmp(&c_score), Ordering::Equal) && *id < c_id)
+            });
+        }
+        let remaining_candidates = ranked.len();
 
+        // Stage 5: Card-Fast Projection / Conditional MVCC Fetch + Context-Window Greedy Token Packing
         let mut hits = Vec::new();
         let mut used_tokens = 0_usize;
         let mut truncated = false;
         let max_tokens = q.max_tokens;
+        let mut last_emitted: Option<(f32, MemoryId)> = None;
+
+        if matches!(max_tokens, Some(0)) {
+            return Ok(QueryResult {
+                hits,
+                total_candidates,
+                estimated_tokens: 0,
+                truncated: remaining_candidates > 0,
+                next_cursor: None,
+            });
+        }
+
+        let candidate_page: Vec<MemoryId> = match q.detail {
+            DetailLevel::Cards => Vec::new(),
+            DetailLevel::Hybrid => ranked.iter().take(3).map(|(id, _, _)| *id).collect(),
+            DetailLevel::Full => ranked.iter().take(limit).map(|(id, _, _)| *id).collect(),
+        };
+
+        let item_map: HashMap<MemoryId, MemoryItem> = if candidate_page.is_empty() {
+            HashMap::new()
+        } else {
+            self.store
+                .get_many(&candidate_page)?
+                .into_iter()
+                .map(|(item, _)| (item.id, item))
+                .collect()
+        };
+
+        let edge_map: HashMap<MemoryId, Vec<EdgeAssertion>> =
+            if matches!(q.detail, DetailLevel::Full) && !candidate_page.is_empty() {
+                self.store.get_edge_details_many(&candidate_page)?
+            } else {
+                HashMap::new()
+            };
 
         for (rank_idx, (id, score, sig)) in ranked.into_iter().enumerate() {
             if hits.len() >= limit {
                 truncated = true;
                 break;
             }
-            let Some((item, state)) = item_map.get(&id) else {
-                continue;
-            };
-            let include_body = match q.detail {
-                DetailLevel::Cards => false,
-                DetailLevel::Full => true,
-                DetailLevel::Hybrid => rank_idx < 3,
+
+            let card = match q.detail {
+                DetailLevel::Cards => {
+                    let Some(c) = self.store.card(id, q.as_of_ms) else {
+                        continue;
+                    };
+                    c
+                }
+                DetailLevel::Hybrid if rank_idx >= 3 => {
+                    let Some(c) = self.store.card(id, q.as_of_ms) else {
+                        continue;
+                    };
+                    c
+                }
+                DetailLevel::Hybrid => {
+                    let Some(item) = item_map.get(&id) else {
+                        continue;
+                    };
+                    let state = self.store.effective_state(id, q.as_of_ms);
+                    build_card(item, state, true, Vec::new())
+                }
+                DetailLevel::Full => {
+                    let Some(item) = item_map.get(&id) else {
+                        continue;
+                    };
+                    let state = self.store.effective_state(id, q.as_of_ms);
+                    let edges = edge_map
+                        .get(&id)
+                        .map(|all| {
+                            all.iter()
+                                .filter(|e| q.as_of_ms.is_none_or(|c| e.created_at_ms <= c))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    build_card(item, state, true, edges)
+                }
             };
 
-            let card = build_card(item, state.clone(), include_body);
             let card_tokens = estimate_card_tokens(&card);
-
-            if let Some(budget) = max_tokens {
-                if budget == 0 {
-                    truncated = true;
-                    break;
-                }
-                if !hits.is_empty() && used_tokens + card_tokens > budget {
-                    truncated = true;
-                    break;
-                }
+            if let Some(budget) = max_tokens
+                && !hits.is_empty()
+                && used_tokens + card_tokens > budget
+            {
+                truncated = true;
+                break;
             }
 
             used_tokens += card_tokens;
+            last_emitted = Some((score, id));
             hits.push(QueryHit {
                 card,
                 score,
@@ -200,19 +308,25 @@ impl QueryEngine {
             });
         }
 
-        if !truncated && total_candidates > hits.len() {
+        if !truncated && remaining_candidates > hits.len() {
             truncated = true;
         }
+        let next_cursor = if truncated && !hits.is_empty() && hits.len() < remaining_candidates {
+            last_emitted.map(|(s, id)| encode_cursor(s, id, now_ms))
+        } else {
+            None
+        };
 
         Ok(QueryResult {
             hits,
             total_candidates,
             estimated_tokens: used_tokens,
             truncated,
+            next_cursor,
         })
     }
 
-    /// Direct ID fetch with optional relations, supersession lineage, and associative neighbors.
+    /// Direct ID fetch sharing MVCC read snapshots with optional relations, lineage, and neighbors.
     pub fn get_memories(
         &self,
         ids: &[MemoryId],
@@ -237,16 +351,23 @@ impl QueryEngine {
         }
 
         let items = self.store.get_many(&resolved_ids)?;
-        let mut out = Vec::with_capacity(items.len());
+        let item_ids: Vec<MemoryId> = items.iter().map(|(it, _)| it.id).collect();
+        let mut edges_by_id = if include_relations && !item_ids.is_empty() {
+            self.store.get_edge_details_many(&item_ids)?
+        } else {
+            HashMap::new()
+        };
 
+        let mut out = Vec::with_capacity(items.len());
         for (item, _) in items {
             if as_of_ms.is_some_and(|cutoff| item.created_at_ms > cutoff) {
                 continue;
             }
             let effective_state = self.store.effective_state(item.id, as_of_ms);
             let edges = if include_relations {
-                self.store
-                    .get_edge_details(item.id)?
+                edges_by_id
+                    .remove(&item.id)
+                    .unwrap_or_default()
                     .into_iter()
                     .filter(|e| as_of_ms.is_none_or(|cutoff| e.created_at_ms <= cutoff))
                     .collect()
@@ -261,16 +382,16 @@ impl QueryEngine {
             };
 
             let neighbors = if neighbor_depth > 0 {
-                let mut neigh_q = MemoryQuery {
+                let neigh_q = MemoryQuery {
                     seed_id: Some(item.id),
                     associate_depth: neighbor_depth.min(2),
                     limit: 8,
                     max_tokens: Some(900),
                     as_of_ms,
                     status_filter: StatusFilter::ActiveOnly,
+                    follow_supersedes: true,
                     ..MemoryQuery::default()
                 };
-                neigh_q.follow_supersedes = true;
                 self.query(neigh_q)?
                     .hits
                     .into_iter()
@@ -298,6 +419,7 @@ impl QueryEngine {
         } else {
             req.max_tokens
         };
+        let req_ns = req.namespace.as_ref();
         let mut combined: HashMap<MemoryId, (f32, Vec<String>)> = HashMap::new();
 
         // 1. Task hint associative query
@@ -320,18 +442,22 @@ impl QueryEngine {
             }
         }
 
-        // 2. Active files references (prioritizes pitfalls & decisions touching edited files)
+        // 2. Active files references (prioritizes pitfalls & decisions touching edited files inside namespace scope)
         for file_path in &req.active_files {
             let norm = mindex_core::normalize_posix_path(file_path);
             for id in self
                 .store
-                .scan_by_reference(Some(RefTarget::KIND_FILE_SPAN), &norm, 8)?
+                .scan_by_reference(Some(RefTarget::KIND_FILE_SPAN), &norm, 12)?
             {
                 let head = self.walk_supersedes_head(id, None);
-                if self.store.effective_state(head, None).is_live() {
+                if self.accept_context_candidate(head, req_ns) {
+                    let bonus = 0.85 + self.verified_bonus(head);
                     let entry = combined.entry(head).or_insert((0.0, Vec::new()));
-                    entry.0 = entry.0.max(0.85);
-                    entry.1.push(format!("active_file:{norm}"));
+                    entry.0 = entry.0.max(bonus);
+                    let reason = format!("active_file:{norm}");
+                    if !entry.1.contains(&reason) {
+                        entry.1.push(reason);
+                    }
                 }
             }
         }
@@ -343,33 +469,57 @@ impl QueryEngine {
             let key = format!("branch:{}", branch.trim().to_ascii_lowercase());
             for id in self
                 .store
-                .scan_by_reference(Some(RefTarget::KIND_GIT_OBJECT), &key, 6)?
+                .scan_by_reference(Some(RefTarget::KIND_GIT_OBJECT), &key, 8)?
             {
                 let head = self.walk_supersedes_head(id, None);
-                if self.store.effective_state(head, None).is_live() {
+                if self.accept_context_candidate(head, req_ns) {
+                    let bonus = 0.75 + self.verified_bonus(head);
                     let entry = combined.entry(head).or_insert((0.0, Vec::new()));
-                    entry.0 = entry.0.max(0.75);
-                    entry.1.push(format!("branch:{branch}"));
+                    entry.0 = entry.0.max(bonus);
+                    let reason = format!("branch:{branch}");
+                    if !entry.1.contains(&reason) {
+                        entry.1.push(reason);
+                    }
                 }
             }
         }
 
         // 4. Namespace recent decisions / pitfalls / open tasks
-        if let Some(ref ns) = req.namespace {
-            for id in self.store.scan_by_namespace(ns, true, None, None, 20)? {
+        if let Some(ns) = req_ns {
+            let mut open_tasks_added = 0_usize;
+            for id in self.store.scan_by_namespace(ns, true, None, None, 50)? {
                 let head = self.walk_supersedes_head(id, None);
                 if let Some(meta) = self.store.node_meta(head)
+                    && meta.namespace.matches_prefix(ns)
                     && self.store.effective_state(head, None).is_live()
                 {
+                    let is_task = meta.kind == MemoryKind::Task;
+                    if is_task {
+                        open_tasks_added += 1;
+                    }
                     let kind_bonus = match meta.kind {
                         MemoryKind::Pitfall | MemoryKind::Decision => 0.70,
-                        MemoryKind::Task => 0.65,
+                        MemoryKind::Task => 0.68,
                         MemoryKind::Fact | MemoryKind::Procedure => 0.55,
                         MemoryKind::Observation | MemoryKind::SessionDigest => 0.35,
                     };
+                    if combined.len() >= 24 && !is_task && kind_bonus < 0.55 {
+                        continue;
+                    }
+                    let bonus = kind_bonus + self.verified_bonus(head);
                     let entry = combined.entry(head).or_insert((0.0, Vec::new()));
-                    entry.0 = entry.0.max(kind_bonus);
-                    entry.1.push(format!("namespace:{}", ns.as_str()));
+                    entry.0 = entry.0.max(bonus);
+                    let reason = if is_task {
+                        format!("open_task:{}", ns.as_str())
+                    } else {
+                        format!("namespace:{}", ns.as_str())
+                    };
+                    if !entry.1.contains(&reason) {
+                        entry.1.push(reason);
+                    }
+                    if open_tasks_added >= 10 && combined.len() >= 30 {
+                        break;
+                    }
                 }
             }
         }
@@ -378,13 +528,17 @@ impl QueryEngine {
         if let Some(ref sid) = req.session_id {
             for id in self
                 .store
-                .scan_by_reference(Some(RefTarget::KIND_SESSION), sid, 8)?
+                .scan_by_reference(Some(RefTarget::KIND_SESSION), sid, 12)?
             {
                 let head = self.walk_supersedes_head(id, None);
-                if self.store.effective_state(head, None).is_live() {
+                if self.accept_context_candidate(head, req_ns) {
+                    let bonus = 0.60 + self.verified_bonus(head);
                     let entry = combined.entry(head).or_insert((0.0, Vec::new()));
-                    entry.0 = entry.0.max(0.60);
-                    entry.1.push("current_session".to_owned());
+                    entry.0 = entry.0.max(bonus);
+                    let reason = "current_session".to_owned();
+                    if !entry.1.contains(&reason) {
+                        entry.1.push(reason);
+                    }
                 }
             }
         }
@@ -396,22 +550,14 @@ impl QueryEngine {
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
 
         let total_candidates = ranked.len();
-        let fetch_ids: Vec<MemoryId> = ranked.iter().take(40).map(|(id, _, _)| *id).collect();
-        let fetched = self.store.get_many(&fetch_ids)?;
-        let item_map: HashMap<MemoryId, (MemoryItem, EffectiveState)> = fetched
-            .into_iter()
-            .map(|(item, state)| (item.id, (item, state)))
-            .collect();
-
         let mut hits = Vec::new();
         let mut used_tokens = 0_usize;
         let mut truncated = false;
 
         for (id, score, reasons) in ranked {
-            let Some((item, state)) = item_map.get(&id) else {
+            let Some(card) = self.store.card(id, None) else {
                 continue;
             };
-            let card = build_card(item, state.clone(), false);
             let card_tokens = estimate_card_tokens(&card);
             if !hits.is_empty() && used_tokens + card_tokens > budget {
                 truncated = true;
@@ -428,12 +574,42 @@ impl QueryEngine {
             });
         }
 
+        if !truncated && total_candidates > hits.len() {
+            truncated = true;
+        }
+
         Ok(QueryResult {
             hits,
             total_candidates,
             estimated_tokens: used_tokens,
             truncated,
+            next_cursor: None,
         })
+    }
+
+    fn accept_context_candidate(
+        &self,
+        id: MemoryId,
+        ns_scope: Option<&mindex_core::Namespace>,
+    ) -> bool {
+        let Some(meta) = self.store.node_meta(id) else {
+            return false;
+        };
+        if let Some(scope) = ns_scope
+            && !meta.namespace.matches_prefix(scope)
+        {
+            return false;
+        }
+        self.store.effective_state(id, None).is_live()
+    }
+
+    fn verified_bonus(&self, id: MemoryId) -> f32 {
+        match self.store.effective_state(id, None) {
+            EffectiveState::Verified { corroborations, .. } => {
+                0.10 + 0.03 * (corroborations.min(3) as f32)
+            }
+            _ => 0.0,
+        }
     }
 
     fn collect_filtered_seeds(
@@ -441,35 +617,68 @@ impl QueryEngine {
         q: &MemoryQuery,
         seed_cap: usize,
     ) -> Result<Vec<MemoryId>, QueryError> {
-        let raw_ids = if let Some(ref ref_q) = q.reference {
-            self.store
-                .scan_by_reference(ref_q.kind, &ref_q.value, seed_cap * 2)?
-        } else if let Some(first_tag) = q.tags.first() {
-            self.store.scan_by_tag(first_tag, seed_cap * 2)?
-        } else if let Some(ref ns) = q.namespace {
-            self.store.scan_by_namespace(
+        let probe = (seed_cap * 8).max(500);
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        let mut push_filtered = |ids: Vec<MemoryId>| -> bool {
+            for id in ids {
+                if out.len() >= seed_cap {
+                    return true;
+                }
+                if seen.contains(&id) {
+                    continue;
+                }
+                if let Some(meta) = self.store.node_meta(id)
+                    && self.matches_non_ref_filters(&meta, q, false)
+                {
+                    seen.insert(id);
+                    out.push(id);
+                }
+            }
+            out.len() >= seed_cap
+        };
+
+        if let Some(ref ref_q) = q.reference {
+            let ids = self
+                .store
+                .scan_by_reference(ref_q.kind, &ref_q.value, probe)?;
+            let _ = push_filtered(ids);
+            return Ok(out);
+        }
+
+        if let Some(first_tag) = q.tags.first() {
+            let ids = self.store.scan_by_tag(first_tag, probe)?;
+            let saturated = push_filtered(ids);
+            if !saturated && let Some(ref ns) = q.namespace {
+                let ns_ids = self.store.scan_by_namespace(
+                    ns,
+                    q.include_sub_namespaces,
+                    q.date_from_ms,
+                    q.date_to_ms,
+                    probe,
+                )?;
+                let _ = push_filtered(ns_ids);
+            }
+            return Ok(out);
+        }
+
+        if let Some(ref ns) = q.namespace {
+            let ids = self.store.scan_by_namespace(
                 ns,
                 q.include_sub_namespaces,
                 q.date_from_ms,
                 q.date_to_ms,
-                seed_cap * 2,
-            )?
-        } else {
-            self.store
-                .scan_by_date(q.date_from_ms, q.date_to_ms, seed_cap * 2)?
-        };
-
-        let mut out = Vec::new();
-        for id in raw_ids {
-            if let Some(meta) = self.store.node_meta(id)
-                && self.matches_non_ref_filters(&meta, q, false)
-            {
-                out.push(id);
-                if out.len() >= seed_cap {
-                    break;
-                }
-            }
+                probe,
+            )?;
+            let _ = push_filtered(ids);
+            return Ok(out);
         }
+
+        let ids = self
+            .store
+            .scan_by_date(q.date_from_ms, q.date_to_ms, probe)?;
+        let _ = push_filtered(ids);
         Ok(out)
     }
 
@@ -481,18 +690,20 @@ impl QueryEngine {
     ) {
         let mut frontier: Vec<(MemoryId, f32)> =
             signals.iter().map(|(id, s)| (*id, s.activation)).collect();
-        frontier.sort_by(|a, b| b.1.total_cmp(&a.1));
+        frontier.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
         frontier.truncate(64);
+
+        let mut closed: HashSet<MemoryId> = HashSet::new();
 
         for hop in 1..=depth {
             let mut next_frontier_map: HashMap<MemoryId, f32> = HashMap::new();
 
             for (u, act_u) in frontier {
-                if act_u < MIN_ACTIVATION {
+                if act_u < MIN_ACTIVATION || !closed.insert(u) {
                     continue;
                 }
 
-                // Typed graph edges (both outbound & inbound)
+                // Typed graph edges (both outbound & inbound) sorted by weight then newest edge.
                 let mut edges = Vec::new();
                 edges.extend_from_slice(&self.store.edges_out(u));
                 edges.extend_from_slice(&self.store.edges_in(u));
@@ -501,14 +712,23 @@ impl QueryEngine {
                     b.kind
                         .activation_weight()
                         .total_cmp(&a.kind.activation_weight())
+                        .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                        .then_with(|| b.edge_id.cmp(&a.edge_id))
                 });
                 edges.truncate(MAX_EDGE_FANOUT);
 
                 for edge in edges {
+                    if edge.peer == u {
+                        continue;
+                    }
                     let transmitted = (act_u * HOP_DECAY * edge.kind.activation_weight()).min(1.0);
                     if transmitted >= MIN_ACTIVATION {
                         let entry = signals.entry(edge.peer).or_default();
-                        if transmitted > entry.activation {
+                        if !closed.contains(&edge.peer) {
+                            entry.activation = (entry.activation
+                                + transmitted * (1.0 - entry.activation))
+                                .min(1.0);
+                        } else if transmitted > entry.activation {
                             entry.activation = transmitted;
                         }
                         let reason = format!("{hop}-hop {} via {u}", edge.kind.as_str());
@@ -535,7 +755,11 @@ impl QueryEngine {
                         (act_u * HOP_DECAY * ref_target.shared_bridge_weight()).min(1.0);
                     if transmitted >= MIN_ACTIVATION {
                         let entry = signals.entry(peer).or_default();
-                        if transmitted > entry.activation {
+                        if !closed.contains(&peer) {
+                            entry.activation = (entry.activation
+                                + transmitted * (1.0 - entry.activation))
+                                .min(1.0);
+                        } else if transmitted > entry.activation {
                             entry.activation = transmitted;
                         }
                         let reason = format!("shared ref ({})", ref_target.search_tokens());
@@ -551,7 +775,7 @@ impl QueryEngine {
             }
 
             let mut next_frontier: Vec<(MemoryId, f32)> = next_frontier_map.into_iter().collect();
-            next_frontier.sort_by(|a, b| b.1.total_cmp(&a.1));
+            next_frontier.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
             next_frontier.truncate(64);
             frontier = next_frontier;
             if frontier.is_empty() {
@@ -590,17 +814,19 @@ impl QueryEngine {
             }
             let state = self.store.effective_state(id, q.as_of_ms);
 
-            let (target_id, replaced_from) =
-                if q.follow_supersedes && matches!(state, EffectiveState::Superseded { .. }) {
-                    let head = self.walk_supersedes_head(id, q.as_of_ms);
-                    if head != id {
-                        (head, Some(id))
-                    } else {
-                        (id, None)
-                    }
+            let (target_id, replaced_from) = if q.follow_supersedes
+                && !matches!(q.status_filter, StatusFilter::IncludeInactive)
+                && matches!(state, EffectiveState::Superseded { .. })
+            {
+                let head = self.walk_supersedes_head(id, q.as_of_ms);
+                if head != id {
+                    (head, Some(id))
                 } else {
                     (id, None)
-                };
+                }
+            } else {
+                (id, None)
+            };
 
             let Some(target_meta) = self.store.node_meta(target_id) else {
                 continue;
@@ -609,13 +835,9 @@ impl QueryEngine {
                 continue;
             }
 
-            // When expanding from `seed_id`, allow associative neighbors even across namespaces
-            // unless explicit filters restrict them; always keep direct `seed_id` filter check lenient.
+            // Direct `seed_id` stays allowed even if its namespace differs; neighbors must obey explicit filters.
             let is_seed = q.seed_id == Some(target_id);
-            if !is_seed
-                && q.seed_id.is_none()
-                && !self.matches_non_ref_filters(&target_meta, q, false)
-            {
+            if !is_seed && !self.matches_non_ref_filters(&target_meta, q, false) {
                 continue;
             }
             if let Some(ref wl) = ref_whitelist
@@ -717,33 +939,80 @@ impl QueryEngine {
         curr
     }
 
+    /// Breadth-first collection over supersession/merge ancestry DAG starting from `head`.
     fn collect_supersession_history(&self, head: MemoryId, as_of_ms: Option<u64>) -> Vec<MemoryId> {
+        let max_nodes = MAX_SUPERSESSION_HOPS * 2;
         let mut chain = vec![head];
         let mut visited = HashSet::new();
         visited.insert(head);
-        let mut curr = head;
-        for _ in 0..MAX_SUPERSESSION_HOPS {
-            let out_edges = self.store.edges_out(curr);
-            let prev = out_edges
-                .iter()
-                .filter(|e| {
-                    e.kind == EdgeKind::Supersedes && as_of_ms.is_none_or(|c| e.created_at_ms <= c)
-                })
-                .map(|e| e.peer)
-                .find(|p| visited.insert(*p));
-            match prev {
-                Some(p) => {
-                    chain.push(p);
-                    curr = p;
+        let mut queue = VecDeque::new();
+        queue.push_back(head);
+
+        while let Some(curr) = queue.pop_front() {
+            if chain.len() >= max_nodes {
+                break;
+            }
+            let mut out_edges = self.store.edges_out(curr);
+            out_edges.sort_by(|a, b| {
+                b.created_at_ms
+                    .cmp(&a.created_at_ms)
+                    .then_with(|| b.edge_id.cmp(&a.edge_id))
+            });
+            for edge in out_edges {
+                if matches!(edge.kind, EdgeKind::Supersedes | EdgeKind::Merges)
+                    && as_of_ms.is_none_or(|c| edge.created_at_ms <= c)
+                    && visited.insert(edge.peer)
+                {
+                    chain.push(edge.peer);
+                    if chain.len() >= max_nodes {
+                        break;
+                    }
+                    queue.push_back(edge.peer);
                 }
-                None => break,
             }
         }
         chain
     }
 }
 
-fn build_card(item: &MemoryItem, state: EffectiveState, include_body: bool) -> MemoryCard {
+fn encode_cursor(score: f32, id: MemoryId, now_ms: u64) -> String {
+    format!("{:08x}:{id}:{now_ms}", score.to_bits())
+}
+
+fn decode_cursor(raw: &str) -> Result<(f32, MemoryId, u64), QueryError> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split(':');
+    let Some(bits_hex) = parts.next() else {
+        return Err(QueryError::InvalidCursor(raw.to_owned()));
+    };
+    let Some(id_str) = parts.next() else {
+        return Err(QueryError::InvalidCursor(raw.to_owned()));
+    };
+    let Some(now_str) = parts.next() else {
+        return Err(QueryError::InvalidCursor(raw.to_owned()));
+    };
+    if parts.next().is_some() || bits_hex.len() != 8 {
+        return Err(QueryError::InvalidCursor(raw.to_owned()));
+    }
+    let bits =
+        u32::from_str_radix(bits_hex, 16).map_err(|_| QueryError::InvalidCursor(raw.to_owned()))?;
+    let score = f32::from_bits(bits);
+    if !score.is_finite() {
+        return Err(QueryError::InvalidCursor(raw.to_owned()));
+    }
+    let id = MemoryId::from_str(id_str).map_err(|_| QueryError::InvalidCursor(raw.to_owned()))?;
+    let now_ms = now_str
+        .parse::<u64>()
+        .map_err(|_| QueryError::InvalidCursor(raw.to_owned()))?;
+    Ok((score, id, now_ms))
+}
+
+fn build_card(
+    item: &MemoryItem,
+    state: EffectiveState,
+    include_body: bool,
+    edges: Vec<EdgeAssertion>,
+) -> MemoryCard {
     MemoryCard {
         id: item.id,
         created_at_ms: item.created_at_ms,
@@ -763,6 +1032,7 @@ fn build_card(item: &MemoryItem, state: EffectiveState, include_body: bool) -> M
         } else {
             Vec::new()
         },
+        edges,
     }
 }
 
@@ -772,7 +1042,8 @@ fn estimate_card_tokens(card: &MemoryCard) -> usize {
         + card.namespace.as_str().len()
         + card.tags.iter().map(String::len).sum::<usize>()
         + card.body.as_ref().map_or(0, String::len)
-        + card.references.len() * 24;
+        + card.references.len() * 24
+        + card.edges.len() * 32;
     base_overhead + estimate_tokens(text_bytes)
 }
 

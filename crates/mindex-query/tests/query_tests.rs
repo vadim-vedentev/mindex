@@ -3,7 +3,8 @@ use mindex_core::{
     Namespace, RefTarget, RelationDraft,
 };
 use mindex_query::{
-    ContextRequest, DetailLevel, MemoryQuery, QueryEngine, RefQuery, StatusFilter, parse_date_bound,
+    ContextRequest, DetailLevel, MemoryQuery, QueryEngine, QueryError, RefQuery, StatusFilter,
+    parse_date_bound,
 };
 use mindex_store::{MemoryStore, StoreConfig};
 use std::error::Error;
@@ -246,6 +247,309 @@ async fn supersession_resolution_time_travel_and_token_budget() -> Result<(), Bo
         ..ContextRequest::default()
     })?;
     assert!(!ctx.hits.is_empty());
+
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lexical_reference_conjunction_tag_pushdown_and_seed_filter_enforcement()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = Arc::new(MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?);
+    let engine = QueryEngine::new(Arc::clone(&store));
+
+    let explicit = || CaptureSource {
+        agent: None,
+        session_id: None,
+        mode: CaptureMode::Explicit,
+    };
+
+    // Match: postgres + src/db.rs + tag "sql"
+    let match_item = store
+        .remember(MemoryDraft {
+            summary: Some("Postgres connection pool sizing".to_owned()),
+            body: Some("Tune max_connections in pg pool".to_owned()),
+            namespace: "app/db".to_owned(),
+            kind: MemoryKind::Decision,
+            tags: vec!["sql".to_owned()],
+            references: vec![RefTarget::FileSpan {
+                path: "src/db.rs".to_owned(),
+                line_start: Some(1),
+                line_end: Some(20),
+            }],
+            source: explicit(),
+            relations: vec![],
+        })
+        .await?;
+
+    // Non-matching lexical text sharing src/db.rs
+    let ref_only_item = store
+        .remember(MemoryDraft {
+            summary: Some("Refactor module formatting".to_owned()),
+            body: Some("Run rustfmt on db helpers".to_owned()),
+            namespace: "app/db".to_owned(),
+            kind: MemoryKind::Observation,
+            tags: vec!["fmt".to_owned()],
+            references: vec![RefTarget::FileSpan {
+                path: "src/db.rs".to_owned(),
+                line_start: Some(50),
+                line_end: Some(60),
+            }],
+            source: explicit(),
+            relations: vec![],
+        })
+        .await?;
+
+    // Sibling item in different namespace linked to match_item, must be excluded when namespace/tag filtered
+    let foreign_neighbor = store
+        .remember(MemoryDraft {
+            summary: Some("Other subsystem styling notes".to_owned()),
+            body: Some("Unrelated CSS theme constants".to_owned()),
+            namespace: "other/ui".to_owned(),
+            kind: MemoryKind::Observation,
+            tags: vec!["ui".to_owned()],
+            references: vec![],
+            source: explicit(),
+            relations: vec![RelationDraft {
+                target_id: match_item.item.id,
+                kind: EdgeKind::RelatesTo,
+                rationale: None,
+            }],
+        })
+        .await?;
+
+    // Same namespace neighbor matching filters
+    let local_neighbor = store
+        .remember(MemoryDraft {
+            summary: Some("Prepared statement cache invariant".to_owned()),
+            body: Some("Reuse parameterized statements".to_owned()),
+            namespace: "app/db".to_owned(),
+            kind: MemoryKind::Decision,
+            tags: vec!["sql".to_owned()],
+            references: vec![],
+            source: explicit(),
+            relations: vec![RelationDraft {
+                target_id: match_item.item.id,
+                kind: EdgeKind::DependsOn,
+                rationale: None,
+            }],
+        })
+        .await?;
+
+    // Noise items with "postgres" keyword but WITHOUT "sql" tag to exercise lexical tag pushdown.
+    for i in 0..80 {
+        store
+            .remember(MemoryDraft {
+                summary: Some(format!("Postgres noisy metric sample {i}")),
+                body: Some("postgres postgres postgres".to_owned()),
+                namespace: "app/noise".to_owned(),
+                kind: MemoryKind::Observation,
+                tags: vec!["noise".to_owned()],
+                references: vec![],
+                source: explicit(),
+                relations: vec![],
+            })
+            .await?;
+    }
+
+    store.flush().await?;
+
+    // query + reference must NOT include ref_only_item.
+    let conj = engine.query(MemoryQuery {
+        query: Some("postgres".to_owned()),
+        reference: Some(RefQuery {
+            kind: Some(RefTarget::KIND_FILE_SPAN),
+            value: "src/db.rs".to_owned(),
+        }),
+        associate_depth: 0,
+        limit: 10,
+        ..MemoryQuery::default()
+    })?;
+    let conj_ids: Vec<_> = conj.hits.iter().map(|h| h.card.id).collect();
+    assert_eq!(conj_ids, vec![match_item.item.id]);
+    assert!(!conj_ids.contains(&ref_only_item.item.id));
+
+    // Lexical search with tag pushdown still finds match_item even behind 80 higher-TF noisy items.
+    let tag_lex = engine.query(MemoryQuery {
+        query: Some("postgres".to_owned()),
+        tags: vec!["sql".to_owned()],
+        associate_depth: 0,
+        limit: 10,
+        ..MemoryQuery::default()
+    })?;
+    assert!(tag_lex.hits.iter().any(|h| h.card.id == match_item.item.id));
+
+    // seed_id query with explicit namespace & tags enforces filters on neighbors.
+    let seeded = engine.query(MemoryQuery {
+        seed_id: Some(match_item.item.id),
+        namespace: Some(Namespace::parse("app/db")?),
+        tags: vec!["sql".to_owned()],
+        associate_depth: 1,
+        limit: 10,
+        ..MemoryQuery::default()
+    })?;
+    let seeded_ids: Vec<_> = seeded.hits.iter().map(|h| h.card.id).collect();
+    assert!(seeded_ids.contains(&match_item.item.id));
+    assert!(seeded_ids.contains(&local_neighbor.item.id));
+    assert!(!seeded_ids.contains(&foreign_neighbor.item.id));
+
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cursor_pagination_full_edges_dag_history_and_context_bundle() -> Result<(), Box<dyn Error>>
+{
+    let dir = TempDir::new()?;
+    let store = Arc::new(MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?);
+    let engine = QueryEngine::new(Arc::clone(&store));
+
+    let explicit = || CaptureSource {
+        agent: None,
+        session_id: None,
+        mode: CaptureMode::Explicit,
+    };
+
+    // Create 7 items for pagination + edges on first item.
+    let mut created = Vec::new();
+    for i in 0..7 {
+        let out = store
+            .remember(MemoryDraft {
+                summary: Some(format!("Paginated memory entry #{i}")),
+                body: Some(format!("Full detail body #{i}")),
+                namespace: "paginate".to_owned(),
+                kind: MemoryKind::Fact,
+                tags: vec!["page".to_owned()],
+                references: vec![RefTarget::FileSpan {
+                    path: "shared/file.rs".to_owned(),
+                    line_start: None,
+                    line_end: None,
+                }],
+                source: explicit(),
+                relations: vec![],
+            })
+            .await?;
+        created.push(out.item.id);
+    }
+
+    // Link last item to both created[0] and created[1] via Merges & Supersedes (multi-edge DAG history)
+    let _ = store
+        .link(created[6], created[0], EdgeKind::Supersedes, None, None)
+        .await?;
+    let _ = store
+        .link(created[6], created[1], EdgeKind::Merges, None, None)
+        .await?;
+
+    // Check max_tokens = Some(0)
+    let zero_budget = engine.query(MemoryQuery {
+        namespace: Some(Namespace::parse("paginate")?),
+        max_tokens: Some(0),
+        ..MemoryQuery::default()
+    })?;
+    assert!(zero_budget.hits.is_empty());
+    assert!(zero_budget.truncated);
+    assert!(zero_budget.next_cursor.is_none());
+
+    // Full detail populates card.edges on linked nodes across IncludeInactive pages (7 items: 3 + 3 + 1).
+    let i1 = engine.query(MemoryQuery {
+        namespace: Some(Namespace::parse("paginate")?),
+        status_filter: StatusFilter::IncludeInactive,
+        detail: DetailLevel::Full,
+        limit: 3,
+        max_tokens: None,
+        ..MemoryQuery::default()
+    })?;
+    assert_eq!(i1.hits.len(), 3);
+    assert!(i1.truncated);
+    assert!(i1.next_cursor.is_some());
+
+    let i2 = engine.query(MemoryQuery {
+        namespace: Some(Namespace::parse("paginate")?),
+        status_filter: StatusFilter::IncludeInactive,
+        detail: DetailLevel::Cards,
+        limit: 3,
+        max_tokens: None,
+        cursor: i1.next_cursor.clone(),
+        ..MemoryQuery::default()
+    })?;
+    assert_eq!(i2.hits.len(), 3);
+    assert!(i2.truncated);
+    assert!(i2.next_cursor.is_some());
+    assert!(
+        i2.hits
+            .iter()
+            .all(|h| h.card.body.is_none() && h.card.edges.is_empty())
+    );
+
+    let i3 = engine.query(MemoryQuery {
+        namespace: Some(Namespace::parse("paginate")?),
+        status_filter: StatusFilter::IncludeInactive,
+        detail: DetailLevel::Full,
+        limit: 3,
+        max_tokens: None,
+        cursor: i2.next_cursor.clone(),
+        ..MemoryQuery::default()
+    })?;
+    assert_eq!(i3.hits.len(), 1);
+    assert!(!i3.truncated);
+    assert!(i3.next_cursor.is_none());
+
+    let mut uniq = std::collections::HashSet::new();
+    let mut found_hit6_edges = false;
+    for h in i1.hits.iter().chain(&i2.hits).chain(&i3.hits) {
+        assert!(uniq.insert(h.card.id));
+        if h.card.id == created[6] && !h.card.edges.is_empty() {
+            assert_eq!(h.card.edges.len(), 2);
+            found_hit6_edges = true;
+        }
+    }
+    assert_eq!(uniq.len(), 7);
+    assert!(found_hit6_edges);
+
+    // Invalid cursor returns structured error.
+    let bad_cur = engine.query(MemoryQuery {
+        cursor: Some("not-a-valid-cursor".to_owned()),
+        ..MemoryQuery::default()
+    });
+    assert!(matches!(bad_cur, Err(QueryError::InvalidCursor(_))));
+
+    // DAG supersession history captures both Supersedes and Merges ancestors.
+    let details = engine.get_memories(&[created[6]], true, true, false, None, 0)?;
+    assert_eq!(details.len(), 1);
+    assert!(details[0].history_chain.contains(&created[6]));
+    assert!(details[0].history_chain.contains(&created[0]));
+    assert!(details[0].history_chain.contains(&created[1]));
+
+    // Context bundle scopes active_files to requested namespace!
+    let scoped = store
+        .remember(MemoryDraft {
+            summary: Some("Scoped open task in ns_ctx".to_owned()),
+            body: None,
+            namespace: "ns_ctx".to_owned(),
+            kind: MemoryKind::Task,
+            tags: vec![],
+            references: vec![RefTarget::FileSpan {
+                path: "shared/file.rs".to_owned(),
+                line_start: None,
+                line_end: None,
+            }],
+            source: explicit(),
+            relations: vec![],
+        })
+        .await?;
+    let ctx = engine.context_bundle(ContextRequest {
+        namespace: Some(Namespace::parse("ns_ctx")?),
+        active_files: vec!["shared/file.rs".to_owned()],
+        max_tokens: 1800,
+        ..ContextRequest::default()
+    })?;
+    assert!(ctx.hits.iter().any(|h| h.card.id == scoped.item.id));
+    assert!(
+        ctx.hits
+            .iter()
+            .all(|h| h.card.namespace.as_str() == "ns_ctx")
+    );
 
     store.close().await?;
     Ok(())
