@@ -6,12 +6,13 @@ Canonical specification for the `mindex-core` domain model.
 
 ## 1. Identity & Immutability
 
-- **Identifier (`MemoryId`)**: **ULID** (128-bit: 48-bit UTC millisecond timestamp + 80-bit CSPRNG entropy, encoded as 26-char Crockford Base32, e.g. `01JCH9K8M2P7X...`).
+- **Identifier (`MemoryId`)**: **ULID** (128-bit: 48-bit UTC millisecond timestamp + 80-bit entropy, generated via a process-local `Mutex<ulid::Generator>` to preserve strict monotonicity within identical milliseconds, encoded as 26-char Crockford Base32, e.g. `01JCH9K8M2P7X...`).
   - Lexicographical string/byte order equals chronological creation order.
-  - Zero central coordination: concurrent writer threads generate unique IDs independently without lock contention.
   - 26 chars vs 36-char UUID saves ~25–30% ID tokens in LLM context windows.
-- **Timestamp (`created_at`)**: UTC epoch milliseconds (`u64`) embedded in the ULID plus optional nanosecond monotonic tie-breaker (`seq: u16`) for strict within-process ordering.
-- **Readonly Invariant**: Once committed, a `MemoryItem` or `EdgeAssertion` is **strictly immutable**. Updates, corrections, completions, and invalidations append new timestamped records rather than mutating existing ones.
+  - Under the optional `schemars` feature, domain enums (`MemoryKind`, `EdgeKind`, `GitObjKind`, `CaptureMode`, `RefTarget`) derive `JsonSchema` directly and `MemoryId` exposes a 26-char ULID string pattern schema for zero-duplication MCP schema generation.
+- **Timestamp (`created_at`)**: UTC epoch milliseconds (`u64`) embedded directly in the ULID (`edge.created_at_ms = edge.id.timestamp_ms()` for edges).
+- **Readonly Invariant & Pre/Post Validation**: Once committed, a `MemoryItem` or `EdgeAssertion` is **strictly immutable**. Updates, corrections, completions, and invalidations append new timestamped records rather than mutating existing ones. `validate_item_record` / `validate_edge_record` verify persistence/import integrity, and `scrub_item` / `scrub_edge` audit secret leaks (`stripe_key`, `gitlab_pat`, GitHub PATs, private keys, AWS keys, Bearer JWTs across `summary`, `body`, `tags`, and `RefTarget::visit_text_fields`).
+- **Allocation-Free Integrity Hashes & Tokenization**: `compute_content_hash` (XXH3-64) and `compute_simhash_parts` use length-prefixed hashing without concatenated temporary allocations; `tokenize_code_ident` and `BOOST_*` constants are shared between core hashing and Tantivy indexing.
 
 ---
 
@@ -51,7 +52,7 @@ pub struct MemoryItem {
 | `references` | 1–5 refs | 32 refs | Reject excess refs |
 
 ### Compact Projection (`MemoryCard`)
-Queries return `MemoryCard` by default (`id`, `created_at_ms`, `namespace`, `kind`, `effective_state`, `summary`, `tags`, `ref_count`, `score`, `activation_path`), reserving full `body` retrieval for `memory_get` or explicit `include_body: true` under token budgets.
+Queries return `MemoryCard` by default (`id`, `created_at_ms`, `namespace`, `kind`, `effective_state`, `summary`, `tags`, `ref_count`, plus optional `body`, `references`, and 1-hop `edges: Vec<EdgeAssertion>` when `detail = Full`), keeping `Cards` projection compact and RAM-served while reserving full `body` and relation payloads for `DetailLevel::Full`, `Hybrid` top-3, or `memory_get`.
 
 ---
 
@@ -112,18 +113,19 @@ An `EdgeAssertion` can be embedded at creation time on a new `MemoryItem` OR cre
 | **Associative** | `CausedBy` / `LeadsTo` | *(new)* | Directed causal chain (root cause <-> symptom <-> fix) |
 | **Associative** | `RelatesTo` | *(new)* | General semantic/contextual link for spreading activation |
 
-### Axis B: Deterministic `EffectiveState` Fold
+### Axis B: Deterministic `EffectiveState` Fold ($O(1)$ Commutative Accumulation)
 
-Given target memory `M` and incoming edges `E_in(M)` sorted chronologically by `edge_id` (optionally filtered by `edge.created_at_ms <= as_of`):
+Given target memory `M` and incoming edges `E_in(M)` (optionally filtered by `edge.created_at_ms <= as_of`), `EpistemicAccumulator` merges edges incrementally and commutes cleanly regardless of insertion order using `(created_at_ms, edge_id)` tie-breaking:
 
-1. **Terminal / Override Check (latest decisive lifecycle edge wins)**:
-   - Latest `Retracts` (if newer than any reinstating edge) -> `EffectiveState::Retracted { by }`.
-   - Else latest `Supersedes` -> `EffectiveState::Superseded { by }` (transitive chain follows `Supersedes*` to find living head!).
-   - Else latest `Resolves` -> `EffectiveState::Resolved { by }`.
-2. **Epistemic Confidence Check (when active)**:
-   - Count `corroborations` and `contradictions`; inspect timestamps of latest `Corroborates` vs latest `Contradicts`.
+1. **Terminal / Override Check (latest decisive lifecycle edge wins):**
+   - Compare latest `Retracts`, `Supersedes`, and `Resolves` by `(created_at_ms, edge_id)`:
+     - Latest decisive is `Retracts` -> `EffectiveState::Retracted { by }`.
+     - Latest decisive is `Supersedes` -> `EffectiveState::Superseded { by }` (transitive chain follows `Supersedes*` to find living head!).
+     - Latest decisive is `Resolves` -> `EffectiveState::Resolved { by }`.
+2. **Epistemic Confidence Check (when no decisive lifecycle override applies):**
+   - Track `corroborations` and `contradictions` counts alongside latest `(created_at_ms, edge_id)` of `Corroborates` vs `Contradicts`.
    - If `latest_contradicts > latest_corroborates` -> `EffectiveState::Contested { corroborations, contradictions }`.
    - Else if `corroborations > 0` -> `EffectiveState::Verified { corroborations, contradictions }`.
    - Else -> `EffectiveState::Active`.
 
-This guarantees deterministic, lock-free state computation at any point in history (`as_of`) without ever mutating historical records.
+This guarantees deterministic $O(1)$ state updates in RAM (`HotGraphCache`) and identical historical evaluation at any `as_of` cutoff without ever mutating historical records.

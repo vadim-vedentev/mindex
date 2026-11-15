@@ -6,18 +6,18 @@ Canonical specification for `mindex-mcp` protocol compliance, tools, resources, 
 
 ## 1. MCP v2.x (`2026-07-28`) Compliance via `rmcp 3.10+`
 
-`mindex-mcp` uses the official Rust SDK (`rmcp` `3.10+`, `rmcp-macros`, `schemars` with JSON Schema `2020-12`) to target the **MCP `2026-07-28` specification** (while remaining backward compatible with `2025-11-25` clients):
+`mindex-mcp` uses the official Rust SDK (`rmcp` `3.10+`) and derives JSON Schema `2020-12` tool schemas directly from `mindex-core` and `mindex-query` (`schemars` features) to target the **MCP `2026-07-28` specification** (while remaining backward compatible with `2025-11-25` clients):
 
-1. **Stateless Core & Discovery (`server/discover`):**
+1. **Stateless Core & Non-Blocking Tokio Runtime Isolation:**
    - Self-describing server metadata under `_meta["io.modelcontextprotocol/serverInfo"]`, capabilities for `tools`, `resources`, `prompts`, and `tasks`.
-   - Zero mandatory session state required on the wire; any tool call is self-contained and safe across restarts or load-balanced/concurrent requests.
-2. **Transports:**
+   - Zero mandatory session state required on the wire; all blocking synchronous store, query, resource read, export, and scrub calls execute inside `tokio::task::spawn_blocking` so concurrent requests never stall Tokio reactor threads.
+2. **Transports & Path Containment Security:**
    - **Streamable HTTP (`transport-streamable-http-server` via Axum):**
-     - Unified `/mcp` endpoint validating `Mcp-Method`, `Mcp-Name`, and `MCP-Protocol-Version` headers.
-     - Default bind `127.0.0.1:8742` (loopback-only with Host header allowlist against DNS rebinding; configurable via `--http`).
-   - **`stdio` (`transport-io`):**
+     - Unified `/mcp` endpoint validating `Mcp-Method`, `Mcp-Name`, and `MCP-Protocol-Version` headers, bound to `127.0.0.1:8742` by default.
+     - Runs with `allow_external_paths = false`: `export_jsonl` / `import_jsonl` canonicalize nearest existing ancestors and enforce strict containment inside `data_dir`, blocking `..` traversal, external absolute paths, and symlink escapes.
+   - **`stdio` (`transport-io`) & Local CLI UDS:**
      - Strict JSON-RPC framing on `stdout`, diagnostics via `tracing` strictly to `stderr`.
-     - Backed automatically by the UDS Auto-Broker (`03-concurrency-and-ipc.md`) so multiple local `stdio` agents share one database cleanly.
+     - Backed automatically by the `LinesCodec` UDS Auto-Broker (`03-concurrency-and-ipc.md`) with `allow_external_paths = true` for trusted local CLI/stdio workflows.
 3. **Response Caching Metadata (`_meta["io.modelcontextprotocol/cache"]`):**
    - Tool/resource/prompt list responses (`tools/list`, `resources/list`, `prompts/list`): `ttlMs: 300_000, cacheScope: "private"`.
    - Immutable single-item resource reads (`mindex://memory/{id}`): `ttlMs: 86_400_000, cacheScope: "private"`.
@@ -60,11 +60,12 @@ Designed for **zero-friction automatic capture** and **explicit user demand**:
   - `associate_depth`: `0..=3` (default `1`)
   - `follow_supersedes`: `bool` (default `true`)
   - `detail`: `"cards" | "hybrid" | "full"` (default `"cards"`)
-  - `limit`: `1..=50` (default `10`), `max_tokens`: `Option<usize>` (default `2000`)
-- **Output:** Ranked results with `MemoryCard`/full body, `effective_state`, `score`, `association_path`, `supersedes_matched`, `estimated_tokens`, `truncated`.
+  - `limit`: `1..=50` (default `10`), `max_tokens`: `Option<usize>` (default `2000`), `cursor`: optional opaque keyset pagination cursor
+- **Output:** Ranked results with `MemoryCard`/full body (plus 1-hop `edges` in `full`), `effective_state`, `score`, `association_reasons`, `supersedes_matched`, `estimated_tokens`, `truncated`, `next_cursor` (invalid cursor maps to JSON-RPC `INVALID_PARAMS`).
 
 ### 2.4 `memory_link` — Immutable Epistemic / Associative Assertion
 - **Inputs:** `from_id: MemoryId` *(or inline `rationale` creating an assertion-only edge)*, `to_id: MemoryId`, `kind: EdgeKind` (`supersedes`, `retracts`, `resolves`, `refines`, `corroborates`, `contradicts`, `scopes`, `depends_on`, `caused_by`, `leads_to`, `relates_to`), `rationale?: String`, `session_id?: String`, `references?: RefTarget[]`.
+- Validates argument shape (`from_id`, `to_id`, self-link guard, rationale/namespace) and RAM `node_meta` / `effective_state` existence *before* triggering optional MRTR confirmation, avoiding wasted round-trips and disk seeks.
 - **Output:** `{ edge_id, created_at_ms, target_new_state }`.
 
 ### 2.5 `memory_context` — Single-Call Session Bootstrap
@@ -77,6 +78,8 @@ Designed for **zero-friction automatic capture** and **explicit user demand**:
 
 ### 2.7 `memory_maintain` — Maintenance, Snapshot Export/Import & Diagnostics
 - **Inputs:** `action: "stats" | "scrub" | "rebuild_fts" | "export_jsonl" | "import_jsonl"`, `path?: String`.
+- `"scrub"` delegates to `store.scrub()`, returning `scanned_items`, `scanned_edges`, and structured `findings` (secret leaks, invalid payloads, dangling edge endpoints).
+- `"export_jsonl"` / `"import_jsonl"` enforce strict `data_dir` containment when `allow_external_paths = false` (HTTP `/mcp`), while permitting arbitrary paths on trusted local CLI/UDS transports (`allow_external_paths = true`).
 - Supports MCP Tasks (`sep-2663`) for non-blocking background execution on rebuild/import/export.
 
 ---
@@ -104,7 +107,6 @@ Designed for **zero-friction automatic capture** and **explicit user demand**:
    - Step 2: Check recent active items in the same namespace via 64-bit `simhash` (Hamming distance `<= 3`) -> flags near-duplicate to prevent runaway agent loop spam.
    - `capture_mode = "explicit"` (user asked "remember this") bypasses auto-suppression so explicit user intent is always persisted verbatim.
 2. **Secret & Credential Redaction Guard:**
-   - Fast compiled regex/entropy pre-write filter detects private key headers (`-----BEGIN ... PRIVATE KEY-----`), common API token prefixes (`sk-`, `ghp_`, `github_pat_`, `AKIA...`, Bearer JWTs) and rejects the write with a clear `SecretDetected` tool error instructing the agent to store non-secret references instead.
-3. **Automatic Metadata Enrichment (Zero Extra Effort for Agents):**
-   - If `references` omits `Session` while `session_id` is supplied at top level or in `_meta`, automatically inject `RefTarget::Session`.
-   - Automatically split/normalize `tags` and `namespace` lowercase slugs.
+   - Fast compiled regex pre-write filter detects private key headers (`-----BEGIN ... PRIVATE KEY-----`), common API token prefixes (`sk-`, `sk_live_`/`rk_live_`, `ghp_`, `github_pat_`, `glpat-`, `AKIA...`, Bearer JWTs) across `summary`, `body`, normalized `tags`, and all `RefTarget` text fields (`RefTarget::visit_text_fields`), rejecting the write with a clear `SecretDetected` tool error instructing the agent to store non-secret references instead.
+3. **Automatic Metadata Enrichment (Single Core Pass):**
+   - `mindex_core::validate_and_build` automatically injects `RefTarget::Session` if `source.session_id` is present and not already attached, while normalizing `tags` and lowercase `namespace` slugs.

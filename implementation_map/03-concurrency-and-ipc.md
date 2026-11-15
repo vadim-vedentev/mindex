@@ -28,23 +28,20 @@ Canonical specification for lock-free parallel reads, non-blocking parallel writ
 
 1. **MVCC Snapshot Isolation (`SurrealKV`):** Read transactions pin an atomic sequence watermark; active writes and background SSTable compactions never acquire reader-blocking locks.
 2. **Immutable Searcher Snapshots (`Tantivy`):** `reader.searcher()` returns a wait-free handle pinned to current committed segments; background segment merges and commits happen asynchronously and atomically swap the reader pointer.
-3. **Lock-Free In-Memory Graph & Effective-State Cache (`HotGraphCache`):**
-   - Stores compact adjacency (`MemoryId -> Arc<[CompactEdge]>`, `MemoryId -> EffectiveState`, and `RefKey -> Arc<[MemoryId]>`) in lock-free concurrent hash structures (`papaya` or `dashmap` with `ArcSwap` edge lists).
-   - Readers traverse 1–3 spreading-activation hops purely in RAM without mutex contention or disk seeks.
+3. **Lock-Free In-Memory Graph & Card Cache (`HotGraphCache`):**
+   - Stores compact node metadata (`CompactNodeMeta` including compact `summary` and `tags`), $O(1)$ `EpistemicAccumulator` state, amortized `EdgeBucket` outgoing/incoming adjacency (`edges_out` / `edges_in` return owned snapshots cleanly), bounded `MAX_REF_PEERS_PER_KEY = 128`, RAM `card()`, prefix `matching_ref_keys()`, and multi-ID exact dedup tracking in concurrent `DashMap` shards.
+   - Readers traverse 1–3 spreading-activation hops and serve `DetailLevel::Cards` projections purely in RAM without mutex contention or disk seeks.
 
 ---
 
 ## 3. Why Parallel Writes Never Block Each Other
 
-1. **Disjoint Key Guarantee:** Because every `MemoryItem` and `EdgeAssertion` uses a fresh CSPRNG+timestamp ULID, all `SurrealKV` mutations target brand-new composite keys. Multiple Tokio tasks calling `txn.commit().await` execute concurrently through `SurrealKV`'s concurrent radix-tree memtable (`vart`) and lock-free commit ring with zero OCC key collisions.
-2. **Decoupled Tantivy Commits (Zero Commit-Lock Contention on Writers):**
-   - Calling `IndexWriter::commit()` on every write would serialize writers and stall throughput under disk fsync.
-   - Instead, committed `SurrealKV` items are:
-     1. Immediately inserted into the lock-free **Hot Delta Buffer** (a lock-free concurrent map + mini inverted index keyed by `MemoryId`, bounded by commit generation).
-     2. Pushed over a multi-producer async channel (`flume` / `tokio::sync::mpsc`) to a background **Tantivy Micro-Batcher** (`commit()` every `50ms` or `256` items, whichever comes first).
-     3. Once `Tantivy` finishes `commit()` + `reader.reload()`, all items up to that batch generation are evicted from the Hot Delta Buffer atomically.
-   - **Result:** Writers return immediately after `SurrealKV` group-commit without waiting for Lucene segment commits, while keyword queries 0.1ms later scan **both** `Tantivy` segments AND the small Hot Delta Buffer for **strict read-your-writes consistency**!
-3. **Idempotent Cache Updates:** Updating `HotGraphCache` appends immutable `CompactEdge` entries and recomputes the target's `EffectiveState` via per-node fine-grained atomic swap (`ArcSwap` / shard lock held for nanoseconds), never stalling unrelated nodes or readers.
+1. **Disjoint Key Guarantee & Striped Auto-Dedup:** Because every `MemoryItem` and `EdgeAssertion` uses a fresh monotonic ULID, all `KvBackend` mutations target brand-new composite keys with zero OCC key collisions. Auto-capture duplicate suppression (`CaptureMode::Auto`) coordinates concurrent identical writes through a **64-stripe async mutex** keyed by `(ns_hash, content_hash)` so identical concurrent writes cannot bypass dedup via TOCTOU while distinct memories stay fully parallel.
+2. **Decoupled Tantivy Commits & Outbox Eviction:**
+   - Committed `KvBackend` items are immediately inserted into `HotDeltaBuffer` — using mini inverted token postings (`token -> HashSet<MemoryId>`) plus `tags` / `namespace` / `kind` / `date` filters so hot reads avoid linear full-buffer scans — and queued to the background **Tantivy Micro-Batcher**.
+   - After `Tantivy` commits (`50ms` / `256` items), evicted batch IDs are removed atomically via `HotDeltaBuffer::evict_ids` (even concurrently with `rebuild_fts`, preserving newer writes!) and drained from `0x0Cftspend:`.
+   - **Result:** Writers return immediately after WAL group-commit while lexical search merges `Tantivy` + `HotDeltaBuffer` for strict read-your-writes consistency.
+3. **$O(1)$ Cache Updates:** Updating `HotGraphCache` appends immutable `CompactEdge` entries into `EdgeBucket` and folds incoming edges via `EpistemicAccumulator` in $O(1)$ per link without rebuilding whole `Arc` slices.
 
 ---
 
@@ -57,25 +54,26 @@ Multiple local AI tools (e.g., 4 parallel subagents or separate IDE windows) oft
 
 Within `<data_dir>`:
 - `mindex.lock` — exclusive non-blocking OS file lock (`std::fs::File::try_lock`, zero `unsafe`) containing `{ pid, sock_path, proto_version }`.
-- `mindex.sock` — local Unix Domain Socket speaking newline-delimited JSON-RPC over async duplex streams.
+- `mindex.sock` — local Unix Domain Socket (`0o600` permissions on Unix) speaking cancel-safe newline-delimited JSON-RPC via `tokio_util::codec::{FramedRead, LinesCodec}` (`16 MiB` max frame guard, preserving partially read large fragmented frames across `tokio::select!`).
 
 **Startup Algorithm (`mindex stdio`):**
 1. Attempt non-blocking lock on `mindex.lock`.
 2. **If lock acquired (Leader):**
-   - Open `SurrealKV` + `Tantivy` + `HotGraphCache`.
-   - Bind `mindex.sock` (cleaning stale socket only after acquiring lock) and accept concurrent UDS client streams alongside local `stdin/stdout` MCP traffic.
-   - On Leader `stdin` EOF (after optional `--linger-secs`, default `0s`), cleanly drain in-flight UDS calls, close `SurrealKV` + `Tantivy`, remove `mindex.sock`, and release `mindex.lock`.
+   - Clean stale `mindex.sock` and **bind `mindex.sock` (`0o600`) immediately** with a `tokio::sync::watch` readiness channel *before* opening `MemoryStore` so concurrent followers connect immediately and await store initialization without polling failures.
+   - Serve local `stdin/stdout` MCP traffic alongside UDS client streams (local stdio + UDS allow external paths for CLI convenience).
+   - On Leader shutdown (`stdin` EOF + optional `--linger-secs`, or `SIGINT`/`SIGTERM`): stop UDS listener and drain in-flight clients -> **unlink `mindex.sock` before closing store** -> flush WAL and close `SurrealKV`/`Tantivy` -> release `mindex.lock`.
 3. **If lock held (Follower):**
-   - Connect to `mindex.sock` and act as a full-duplex JSON-RPC proxy between `stdin/stdout` and Leader's UDS listener, caching only the `initialize`/`initialized` preamble.
-   - If `mindex.sock` disconnects while idle (`in_flight` empty), stay lazily detached and reconnect/self-promote only if a new `stdin` request arrives; if requests are in flight or a new request arrives, re-race leadership election (`10..50ms` backoff), promote in-process or attach to the new Leader, replay `initialize` + pending requests seamlessly without breaking the MCP pipe.
+   - Connect to `mindex.sock` and act as a full-duplex JSON-RPC proxy between `stdin/stdout` and Leader's UDS listener, recording only `initialize`/`notifications/initialized` preamble and `in_flight` request metadata (`id`, raw line, `idempotent` flag).
+   - On UDS disconnect while idle (`in_flight` empty), stay lazily detached until either `stdin` closes or the next request arrives.
+   - **Failover Idempotency Guard:** On unexpected leader crash while requests are in flight, emit JSON-RPC `-32000` errors for in-flight **non-idempotent** mutations (`memory_remember`, `memory_link`, `import_jsonl`, `export_jsonl`) rather than blindly duplicating writes, and replay only **idempotent** requests after re-electing/promoting and replaying `initialize`.
+   - Local CLI admin subcommands (`inspect`, `export`, `import`, `rebuild-fts`) automatically retry short UDS startup backoff, validate `isError` responses, and exit cleanly; `mindex inspect` on a nonexistent `data_dir` reports an empty read-only summary without creating directories or lock files.
 
 **Explicit Daemon Mode (`mindex serve --http 127.0.0.1:PORT`):**
-- Always acts as persistent Leader (holding `mindex.lock`), simultaneously serving Streamable HTTP `/mcp` AND `mindex.sock` so any local `stdio` tool automatically shares the running daemon seamlessly!
+- Holds `mindex.lock`, serves Streamable HTTP `/mcp` with `allow_external_paths = false` (strict `data_dir` containment), and simultaneously serves `mindex.sock` (`allow_external_paths = true`) for local `stdio` and CLI peers.
 
 ---
 
 ## 5. Graceful Shutdown & Backpressure
 
-- Bounded write queue sizes with explicit backpressure metrics rather than unbounded memory growth.
-- On `SIGINT`/`SIGTERM`: stop accepting new writes -> drain pending Tantivy micro-batch + commit -> flush `SurrealKV` -> remove `mindex.sock` -> release `mindex.lock`.
-- Windows portability note: abstract `LocalBrokerTransport` behind a trait (`tokio::net::UnixStream` on Linux/macOS, named pipe on Windows if ever needed later).
+- Bounded write queue sizes and `MAX_IPC_FRAME_BYTES` frame caps with explicit backpressure rather than unbounded memory growth.
+- On `SIGINT` or `SIGTERM`: cancel cleanly (interrupting backoff sleeps immediately) -> drain active UDS clients -> unlink `mindex.sock` -> drain pending Tantivy micro-batch & `flush_wal(true)` -> release `mindex.lock`.

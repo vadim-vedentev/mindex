@@ -19,17 +19,20 @@ Canonical specification for `mindex-store` persistence, indexing, and crash reco
 2. **Full-Text Search Index: `Tantivy` (`v0.27.x`, MIT, pure Rust)**
    - **Why selected:** Wait-free `Searcher` snapshots over immutable segments (`IndexReader`), multi-threaded `IndexWriter::add_document()`, native BM25 scoring, custom code-aware tokenizers (snake_case/camelCase splitting so `mindex_query` or `TreeBuilder` matches sub-tokens!).
 
+### Storage Trait Boundary
+`MemoryStore<B: KvBackend = SurrealKvBackend>` isolates transactions, bidirectional range iterators, WAL flush (`flush_wal(true)`), and graceful close behind `KvBackend`, keeping engine swaps (e.g., future `Fjall` backend) clean without rewriting `mindex-store` business logic.
+
 ---
 
 ## 2. Conflict-Free Disjoint Composite Keyspace (`SurrealKV`)
 
 **Core Principle:** Every write creates new keys terminating in a unique monotonic `MemoryId` (or `EdgeId` ULID). No two concurrent writers ever read-modify-write the same key, reducing OCC write-write conflicts to **0%**.
 
-All keys use big-endian/ASCII prefix separation inside `SurrealKV`:
+All keys use big-endian/ASCII prefix separation inside `KvBackend`:
 
 | Prefix | Key Structure | Value Payload | Purpose |
 | :--- | :--- | :--- | :--- |
-| `0x01` (`mem:`) | `0x01 \| ulid_bytes(16)` | Postcard/Bincode `MemoryItem` | Primary $O(\log N)$ point read by ID; chronological scan |
+| `0x01` (`mem:`) | `0x01 \| ulid_bytes(16)` | Postcard `MemoryItem` | Primary $O(\log N)$ point read by ID; chronological scan |
 | `0x02` (`edge:`) | `0x02 \| edge_ulid(16)` | `EdgeAssertion` (`id, from, to, kind, ts, session, rationale`) | Primary immutable edge log |
 | `0x03` (`eout:`) | `0x03 \| from_ulid(16) \| kind(1) \| edge_ulid(16)` | `to_ulid(16)` | Outbound adjacency prefix scan (depth 1..N traversal) |
 | `0x04` (`ein:`) | `0x04 \| to_ulid(16) \| kind(1) \| edge_ulid(16)` | `from_ulid(16)` | Inbound adjacency + deterministic `EffectiveState` fold |
@@ -38,10 +41,11 @@ All keys use big-endian/ASCII prefix separation inside `SurrealKV`:
 | `0x07` (`date:`) | `0x07 \| ts_be(8) \| mem_ulid(16)` | `ns_hash(8) \| kind(1)` | Global date-range scan (`date_from..date_to`) |
 | `0x08` (`tag:`) | `0x08 \| tag_utf8 \| 0x00 \| mem_ulid(16)` | `empty` | Exact tag filtering without full scan |
 | `0x09` (`dedup:`) | `0x09 \| ns_hash(8) \| content_hash_be(8) \| mem_ulid(16)` | `simhash(8) \| ts_be(8)` | O(1) prefix probe for auto-capture duplicate suppression |
-| `0x0A` (`meta:`) | `0x0A \| meta_key` | `u64` / schema version | Schema version, Tantivy watermark ULID |
+| `0x0A` (`meta:`) | `0x0A \| meta_key` | `u64` / schema version | Schema version (`META_SCHEMA_VERSION`), Tantivy watermark |
+| `0x0C` (`ftspend:`) | `0x0C \| mem_ulid(16)` | `empty` | Transactional FTS outbox ensuring out-of-order concurrent writers never miss indexing |
 
-### Atomic Multi-Key Write Transaction
-Inserting a `MemoryItem` with $R$ references and $E$ edges writes all `0x01..0x09` keys in a **single `SurrealKV` atomic transaction** (`txn.commit().await`). Either the item and every secondary/graph index key commit together, or none do.
+### Atomic Multi-Key & Batch Write Transaction
+`remember` and `remember_batch` write all primary items, edges, secondary indexes (`0x01..0x09`), and `0x0Cftspend:` outbox markers in a **single atomic `KvBackend` write transaction**. Hierarchical namespace scans (`scan_by_namespace`) use starvation-free k-way merge across discovered matching child namespaces (falling back cleanly to `0x07date:` post-filter when >64 sub-namespaces match).
 
 ---
 
@@ -51,28 +55,33 @@ Inserting a `MemoryItem` with $R$ references and $E$ edges writes all `0x01..0x0
 
 | Tantivy Field | Type / Options | Notes |
 | :--- | :--- | :--- |
-| `id` | `STRING \| STORED` | Exact 26-char ULID (`FAST` not required; stored for result mapping) |
+| `id` | `STRING \| STORED` | Exact 26-char ULID (`Term` deletes guarantee idempotent replay) |
 | `created_at_ms` | `u64 \| INDEXED \| FAST` | Supports range queries & fast recency scoring |
-| `namespace` | `TEXT` (prefix/hierarchical tokenizer) + `STRING` (`ns_exact`) | Supports `repo/mindex` matching `repo/mindex/storage` |
+| `namespace` | `TEXT` (`code_ident`) + `STRING` (`ns_exact`) | Supports `repo/mindex` matching `repo/mindex/storage` |
 | `kind` | `STRING \| FAST` | Fast facet filter |
-| `tags` | `TEXT` (`code_ident` tokenizer) | Keyword/tag matching |
-| `summary` | `TEXT` (`code_ident` tokenizer, boost `2.5`) | Primary high-signal lexical field |
-| `body` | `TEXT` (`code_ident` tokenizer, boost `1.0`) | Full atomic content |
-| `refs_text` | `TEXT` (`code_ident` tokenizer) | Flattened filenames, git SHAs, branch names, session IDs |
+| `tags` | `TEXT` (`code_ident`) + `STRING` (`tag_exact`) | Supports both tokenized symbol recall and exact `tag_exact` pushdown |
+| `summary` | `TEXT` (`code_ident`, boost `BOOST_SUMMARY = 2.5`) | Primary high-signal lexical field (queried with `BoostQuery`) |
+| `body` | `TEXT` (`code_ident`, boost `BOOST_BODY = 1.0`) | Full atomic content |
+| `refs_text` | `TEXT` (`code_ident`, boost `BOOST_REFS = 1.0`) | Flattened filenames, git SHAs, branch names, session IDs |
 
 ### `code_ident` Tokenizer Chain
-1. `Raw` / whitespace & punctuation split while preserving original compound tokens (`foo_bar`, `TreeBuilder`) AND emitting split sub-tokens (`foo`, `bar`, `tree`, `builder`).
-2. Lowercasing + ASCII folding.
-3. No aggressive English stemming on code identifiers (prevents mangling crate/symbol names).
+1. Custom Rust `CodeIdentTokenizer` preserving original compound tokens (`foo_bar`, `TreeBuilder`) AND emitting lowercase split snake/camel/path/punctuation sub-tokens (`foo`, `bar`, `tree`, `builder`).
+2. Zero English stemming on code identifiers to avoid mangling symbol/crate names.
 
 ---
 
-## 4. Durability, Crash Recovery & Rebuild Guarantees
+## 4. Durability, Outbox Replay & Diagnostics
 
 - **Source of Truth:** `SurrealKV` WAL + SSTables are the sole canonical durable store.
-- **Tantivy Sync Watermark:** Each Tantivy commit stores `last_indexed_ulid` in Tantivy commit user-metadata (`opstamp` / `commit_meta`) and `0x0Ameta:tantivy_watermark` in `SurrealKV`.
-- **Startup Recovery:**
-  1. Open `SurrealKV` (validates WAL/SSTable CRC32 checksums).
-  2. Read Tantivy's committed `last_indexed_ulid`; scan `0x01mem:` from `last_indexed_ulid..MAX` and replay missing items into Tantivy before serving queries (or concurrently into Hot Delta Buffer while replaying!).
-  3. Hydrate the Lock-Free Hot Adjacency & Effective-State Cache via one sequential scan over `0x01` + `0x02` (fast: 100k compact edge records load in tens of milliseconds).
-- **Explicit Rebuild (`memory_maintain { action: "rebuild_fts" }`):** Drops and deterministically rebuilds the entire Tantivy directory from `SurrealKV` without downtime using atomic directory swap or staged indexing.
+- **Transactional FTS Outbox (`0x0Cftspend:`) & Watermark:**
+  - Every committed `remember` / `remember_batch` inserts `0x0Cftspend:<id>`.
+  - Background Tantivy micro-batcher indexes up to a batch generation, persists user-metadata payload via `PreparedCommit::set_payload`, commits Tantivy idempotently (`delete_term(id)` + `add_document` to eliminate duplicates under replay), deletes drained `0x0C` keys from KV, and advances `0x0Ameta:tantivy_watermark`.
+  - Using the explicit `0x0C` outbox instead of relying solely on sequential ULID ordering guarantees no items are skipped even when concurrent transactions finish out of ULID order.
+- **Schema Evolution & Crash Recovery:**
+  1. `open()` opens `SurrealKV` and `Tantivy`; if `TantivyError::SchemaError` occurs (or `META_SCHEMA_VERSION` changed, e.g., v1 -> v2 adding `tag_exact`/`0x0C`), wipes and streams a full non-OOM rebuild from `0x01mem:` via streaming transactions (`rebuild_fts()`).
+  2. Otherwise replays all `0x0Cftspend:` items (plus items above `last_indexed_ulid`) before serving queries.
+  3. Hydrates `HotGraphCache` via streaming scan of `0x01mem:` and `0x02edge:`.
+- **Streaming `import_jsonl` & `scrub()`:**
+  - `import_jsonl` validates every line (via `validate_item_record` / `validate_edge_record`) upfront before writing any chunked batch transactions.
+  - `scrub()` streams persisted `0x01mem:` and `0x02edge:` records, returning a `ScrubReport` (`scanned_items`, `scanned_edges`, `findings` for secret leaks, invalid payloads, or dangling edge endpoints).
+  - Clean `close()` flushes Tantivy, calls `flush_wal(true)` on `SurrealKV`, and awaits storage close.

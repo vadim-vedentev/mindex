@@ -47,10 +47,10 @@ mindex/
 | Document | Scope (Unique Source of Truth) |
 | :--- | :--- |
 | [`01-memory-model-and-systematic.md`](01-memory-model-and-systematic.md) | Memory item schema, ULID IDs, token budgets, `RefTarget`, `EdgeKind`, `EffectiveState` fold |
-| [`02-storage-engine-and-layout.md`](02-storage-engine-and-layout.md) | Engine selection (`SurrealKV` + `Tantivy`), composite keys, tokenization, durability & rebuild |
-| [`03-concurrency-and-ipc.md`](03-concurrency-and-ipc.md) | Parallel reads, conflict-free parallel writes, hot delta buffer, UDS multi-process broker |
-| [`04-query-associative-ranking.md`](04-query-associative-ranking.md) | Query planner, spreading activation math, supersession resolution, token packing |
-| [`05-mcp-v2-api-and-agent-capture.md`](05-mcp-v2-api-and-agent-capture.md) | MCP `2026-07-28` (`rmcp 3.10+`) wiring, tools, resources, prompts, auto-capture rules |
+| [`02-storage-engine-and-layout.md`](02-storage-engine-and-layout.md) | `KvBackend` abstraction (`SurrealKV` + `Tantivy`), composite keys + `0x0C` outbox, tokenization, recovery & `scrub` |
+| [`03-concurrency-and-ipc.md`](03-concurrency-and-ipc.md) | Parallel reads/writes, `HotGraphCache`/`HotDeltaBuffer`, `LinesCodec` UDS multi-process broker |
+| [`04-query-associative-ranking.md`](04-query-associative-ranking.md) | Query planner, noisy-OR spreading activation, supersession DAG, keyset cursors, token packing |
+| [`05-mcp-v2-api-and-agent-capture.md`](05-mcp-v2-api-and-agent-capture.md) | MCP `2026-07-28` (`rmcp 3.10+`) wiring, shared schemas, path containment, tools, resources, auto-capture |
 
 ---
 
@@ -62,4 +62,4 @@ mindex/
 - [x] **Phase 3 — Associative Query & Ranking (`mindex-query`):** Unified `MemoryQuery` planner, multi-hop spreading activation, `follow_supersedes`, `as_of` time travel, hybrid ranking, greedy `max_tokens` packer + unit/integration tests.
 - [x] **Phase 4 — MCP v2.x Server Surface (`mindex-mcp`):** `rmcp 3.10+` `ServerHandler`, `server/discover` & `initialize`, 7 tools, 5 resources, 3 prompts, `_meta` cache hints, Tasks/MRTR + protocol tests.
 - [x] **Phase 5 — Multi-Process Auto-Broker & CLI:** `mindex.lock` + `mindex.sock` UDS leader election & proxy, Streamable HTTP + `stdio` + CLI admin commands + multi-process concurrency stress test.
-- [x] **Phase 6 — Benchmarks, Hardening & Docs:** Parallel read/write throughput benchmarks, clippy clean pass, README / client setup docs.
+- [x] **Phase 6 — Benchmarks, Audit Hardening & Docs:** Parallel read/write throughput benchmarks, design audit remediation (`0x0C` FTS outbox, `KvBackend`, `LinesCodec` IPC + UDS readiness/idempotency, noisy-OR activation + cursors, `schemars` reuse, HTTP path containment), clippy clean pass, `implementation_map/` sync.
