@@ -9,10 +9,10 @@ Canonical specification for the `mindex-core` domain model.
 - **Identifier (`MemoryId`)**: **ULID** (128-bit: 48-bit UTC millisecond timestamp + 80-bit entropy, generated via a process-local `Mutex<ulid::Generator>` to preserve strict monotonicity within identical milliseconds, encoded as 26-char Crockford Base32, e.g. `01JCH9K8M2P7X...`).
   - Lexicographical string/byte order equals chronological creation order.
   - 26 chars vs 36-char UUID saves ~25–30% ID tokens in LLM context windows.
-  - Under the optional `schemars` feature, domain enums (`MemoryKind`, `EdgeKind`, `GitObjKind`, `CaptureMode`, `RefTarget`) derive `JsonSchema` directly and `MemoryId` exposes a 26-char ULID string pattern schema for zero-duplication MCP schema generation.
+  - Under the optional `schemars` feature, domain enums (`MemoryKind`, `EdgeKind`, `GitObjKind`, `CaptureMode`, `RefTarget`) derive `JsonSchema` directly and `MemoryId` exposes a `type: string` schema with ULID format description (no JSON Schema regex `pattern` constraint) for zero-duplication MCP schema generation.
 - **Timestamp (`created_at`)**: UTC epoch milliseconds (`u64`) embedded directly in the ULID (`edge.created_at_ms = edge.id.timestamp_ms()` for edges).
-- **Readonly Invariant & Pre/Post Validation**: Once committed, a `MemoryItem` or `EdgeAssertion` is **strictly immutable**. Updates, corrections, completions, and invalidations append new timestamped records rather than mutating existing ones. `validate_item_record` / `validate_edge_record` verify persistence/import integrity, and `scrub_item` / `scrub_edge` audit secret leaks (`stripe_key`, `gitlab_pat`, GitHub PATs, private keys, AWS keys, Bearer JWTs across `summary`, `body`, `tags`, and `RefTarget::visit_text_fields`).
-- **Allocation-Free Integrity Hashes & Tokenization**: `compute_content_hash` (XXH3-64) and `compute_simhash_parts` use length-prefixed hashing without concatenated temporary allocations; `tokenize_code_ident` and `BOOST_*` constants are shared between core hashing and Tantivy indexing.
+- **Readonly Invariant & Pre/Post Validation**: Once committed, a `MemoryItem` or `EdgeAssertion` is **strictly immutable**. Updates, corrections, completions, and invalidations append new timestamped records rather than mutating existing ones. `validate_item_structure` validates canonical namespace, non-empty content, and size/tag/reference bounds (reused by both ingress validation and `scrub()`); `validate_item_record` / `validate_edge_record` add secret checks for persistence/import integrity; and `scrub_item` / `scrub_edge` audit secret leaks (`pem_private_key`, `sk_api_key`, `stripe_key`, `github_pat`, `github_fine_pat`, `gitlab_pat`, `aws_access_key`, `slack_token`, `bearer_jwt` across `summary`, `body`, `tags`, edge `rationale`, and `RefTarget::visit_text_fields`).
+- **Allocation-Free Integrity Hashes & Tokenization**: `compute_content_hash` (XXH3-64) and `compute_simhash_parts` use length-prefixed hashing without concatenated temporary allocations; `tokenize_code_ident` is shared across core SimHash hashing, `HotDeltaBuffer`, Tantivy indexing, and query fallback, while `BOOST_*` constants (`BOOST_SUMMARY`, `BOOST_TAGS`, `BOOST_REFS`, `BOOST_BODY`) are shared across `HotDeltaBuffer`, Tantivy indexing, and `mindex-query` fallback scoring.
 
 ---
 
@@ -46,8 +46,8 @@ pub struct MemoryItem {
 ### Context-Window Bounds
 | Field | Soft Target | Hard Limit | Behavior on Exceed |
 | :--- | :--- | :--- | :--- |
-| `summary` | <= 200 bytes (~50 tokens) | 280 bytes | Truncated/rejected with actionable hint |
-| `body` | <= 2,048 bytes (~500 tokens) | 8,192 bytes (~2k tokens) | Reject write with hint to split into atomic memories or attach `RefTarget::GitObject` / `FileSpan` |
+| `summary` | <= 200 bytes (~50 tokens) | 280 bytes (`MAX_SUMMARY_BYTES`) | Explicit summaries > 280 bytes are rejected (`SummaryTooLong`); omitted summaries auto-derived from `body` clip cleanly to <= 280 bytes |
+| `body` | <= 2,048 bytes (`SOFT_BODY_BYTES`, ~500 tokens) | 8,192 bytes (`MAX_BODY_BYTES`, ~2k tokens) | Emit soft warning in MCP `memory_remember` above `SOFT_BODY_BYTES`; reject write above `MAX_BODY_BYTES` with hint to split into atomic memories or attach `RefTarget::GitObject` / `FileSpan` |
 | `tags` | 2–6 tags | 16 tags x 48 bytes | Reject invalid/excess tags |
 | `references` | 1–5 refs | 32 refs | Reject excess refs |
 
@@ -86,7 +86,7 @@ pub enum RefTarget {
 }
 ```
 
-Normalization rules guarantee `FileSpan("src/./store.rs")` and `FileSpan("src/store.rs")` map to the same canonical lookup key, and git OIDs support unambiguous hex prefix matching (minimum 7 hex chars).
+Normalization rules guarantee `FileSpan("src/./store.rs")` and `FileSpan("src/store.rs")` map to the same canonical lookup key, and git OID / reference lookups match canonically or by case-insensitive substring containment (no minimum hex-prefix length enforced).
 
 ---
 
@@ -115,10 +115,10 @@ An `EdgeAssertion` can be embedded at creation time on a new `MemoryItem` OR cre
 
 ### Axis B: Deterministic `EffectiveState` Fold ($O(1)$ Commutative Accumulation)
 
-Given target memory `M` and incoming edges `E_in(M)` (optionally filtered by `edge.created_at_ms <= as_of`), `EpistemicAccumulator` merges edges incrementally and commutes cleanly regardless of insertion order using `(created_at_ms, edge_id)` tie-breaking:
+Given target memory `M` and incoming edges `E_in(M)` (optionally filtered by `edge.created_at_ms <= as_of`), `EpistemicAccumulator` merges edges incrementally and commutes cleanly regardless of insertion order using `(created_at_ms, edge_id, kind_precedence)` tie-breaking:
 
 1. **Terminal / Override Check (latest decisive lifecycle edge wins):**
-   - Compare latest `Retracts`, `Supersedes`, and `Resolves` by `(created_at_ms, edge_id)`:
+   - Compare latest `Retracts`, `Supersedes`, and `Resolves` by `(created_at_ms, edge_id, kind_precedence)` (`Retracts > Supersedes > Resolves`):
      - Latest decisive is `Retracts` -> `EffectiveState::Retracted { by }`.
      - Latest decisive is `Supersedes` -> `EffectiveState::Superseded { by }` (transitive chain follows `Supersedes*` to find living head!).
      - Latest decisive is `Resolves` -> `EffectiveState::Resolved { by }`.

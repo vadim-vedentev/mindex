@@ -11,7 +11,7 @@ Every query resolves through a single unified `MemoryQuery` pipeline regardless 
 | Mode | Trigger | Execution Strategy |
 | :--- | :--- | :--- |
 | **Direct ID Fetch** | `memory_get { id / ids }` | $O(\log N)$ `SurrealKV` snapshot point read + `HotGraphCache` edge/state lookup; optional `follow_supersedes` and `depth` neighbors |
-| **ID-Seeded Associative Recall** | `memory_query { id: seed_id, query: None }` | Seeds spreading activation directly from `seed_id` across typed edges + shared references |
+| **ID-Seeded Associative Recall** | `memory_query { seed_id, query: None }` | Seeds spreading activation directly from `seed_id` across typed edges + shared references |
 | **Keyword Primary Query** | `memory_query { query: "jwt refresh" }` | Parallel `Tantivy` BM25 + `HotDeltaBuffer` lexical match -> top-$K$ seeds -> spreading activation expansion |
 | **Pure Filtered Query** | `memory_query { query: None, reference / namespace / date_from..date_to / kind / tags }` | Direct `SurrealKV` index prefix scans (`0x05ref:`, `0x06ns:`, `0x07date:`, `0x08tag:`) intersected in memory -> optionally expanded associatively |
 | **Hybrid Query** | `memory_query { query + filters + associate_depth }` | Lexical candidates filtered by predicates (pre- or post-filter depending on selectivity) + associative neighborhood scoring |
@@ -22,7 +22,7 @@ Every query resolves through a single unified `MemoryQuery` pipeline regardless 
 
 ### Stage 1: Seed Candidate Generation
 1. Compute candidate set $C_{\text{lex}}$ from `Tantivy` + `HotDeltaBuffer` when `query` is present, pushing `namespace`, `kind`, exact `tags`, and `date` predicates directly into `search_lexical`.
-   - When BOTH `query` AND `reference` are supplied (`has_lexical && reference.is_some()`), widen the lexical candidate cap, strictly intersect with `scan_by_reference` (avoiding re-inserting non-lexical ref-only items), and evaluate uncovered `ref_ids` via `tokenize_code_ident` when global lexical hits are crowded out by noise.
+   - When BOTH `query` AND `reference` are supplied (`has_lexical && reference.is_some()`), widen the lexical candidate cap, strictly intersect with `scan_by_reference` (avoiding re-inserting non-lexical ref-only items), and evaluate uncovered `ref_ids` using `tokenize_code_ident` across `summary`, `tags`, `references`, and `body` weighted by canonical `BOOST_SUMMARY` (`2.5`), `BOOST_TAGS` (`2.0`), `BOOST_REFS` (`1.5`), and `BOOST_BODY` (`1.0`) when global lexical hits are crowded out by noise.
 2. If `query` is `None` and `seed_id` is `None`: adaptively probe `collect_filtered_seeds` from the most selective `KvBackend` index (`reference` -> `tags` + `namespace` -> `namespace` -> `date`), verifying all secondary non-reference filters in RAM (`matches_non_ref_filters`).
 3. If `seed_id` is supplied: inject `(seed_id, activation = 1.0)` directly; discovered neighbors still enforce explicit `namespace`, `kind`, `tags`, `date`, and `reference` filters during Stage 3.
 
@@ -33,17 +33,19 @@ $$A_{\text{next}}(v) = 1 - \big(1 - A_{\text{curr}}(v)\big)\big(1 - A_{\text{cur
 
 *(Combining multiple independent paths via bounded noisy-OR aggregation avoids arbitrary clamping loss while capping per-node fanout at 32 highest-weight edges and pruning energy increments below threshold $\tau = 0.05$!)*
 
-**Edge & Bridge Weights $w(\cdot)$ (with decay $\alpha = 0.55$):**
-- `Refines` / `Supersedes` (forward): `0.95`
+**Edge & Bridge Weights $w(\cdot)$ (symmetric over both `edges_out` and `edges_in`, with hop decay $\alpha = 0.55$):**
+- `Refines` / `Supersedes` / `Merges`: `0.95`
 - `Corroborates` / `Scopes` / `Resolves`: `0.80`
-- `CausedBy` / `LeadsTo` / `DependsOn`: `0.75`
+- `CausedBy` / `LeadsTo` / `DependsOn` / `SplitsFrom`: `0.75`
 - `Contradicts`: `0.70` *(surfaces conflicting facts purposefully so agents don't miss caveats!)*
 - `RelatesTo`: `0.55`
+- `Retracts`: `0.25`
 - **Implicit Shared-Reference Bridges** (weighted by reference specificity, capped at top 8 co-referenced peers):
-  - Shared `GitObject` (commit/diff) or `FileSpan`: `0.50`
+  - Shared `Memory`: `0.70`
+  - Shared `GitObject` (commit/diff), `FileSpan`, or `Uri`: `0.50`
   - Shared `Session`: `0.35`
 
-Each expanded result records an `AssociationReason` (e.g., `"2-hop via caused_by from 01JCH9..."` or `"shared ref file:src/store.rs"`), giving agents transparent explainability!
+Each expanded result records an `AssociationReason` (e.g., `"2-hop caused_by via 01JCH9..."` or `"shared ref (file src/store.rs)"` via `RefTarget::search_tokens`), giving agents transparent explainability!
 
 ---
 
@@ -52,7 +54,7 @@ Each expanded result records an `AssociationReason` (e.g., `"2-hop via caused_by
 - **`follow_supersedes: true` (default for active/contested/open queries):**
   - When `status_filter != IncludeInactive` and a matched node $u$ has `EffectiveState::Superseded`, walk outgoing/reverse `Supersedes*` chain (cycle-guarded via visited set) to the living terminal successor $u^*$.
   - Replace/deduplicate $u$ with $u^*$ in primary results while attaching `supersedes_matched: [u.id]` so the agent gets the **current truth** instead of stale advice; `IncludeInactive` preserves historical superseded items un-collapsed for auditability.
-- **Full DAG Lineage (`collect_supersession_history`):** Traverses all `Supersedes` and `Merges` parents/children in BFS order with cycle detection rather than single-parent linear walks.
+- **Ancestry DAG Lineage (`collect_supersession_history`):** Traverses outbound (`edges_out`) `Supersedes` and `Merges` ancestor edges in BFS order (sorted newest edge first, bounded by `MAX_SUPERSESSION_HOPS * 2` with cycle detection) rather than a single-parent linear walk.
 - **`status_filter` Defaults:**
   - `active_only` (default): keeps `Active`, `Verified`, and `Contested`; hides `Retracted` and superseded predecessors.
   - `include_inactive`: returns `Superseded`, `Retracted`, and `Resolved` items too.
@@ -68,12 +70,15 @@ Each expanded result records an `AssociationReason` (e.g., `"2-hop via caused_by
 
 For every candidate surviving filters:
 
-$$\text{Score}(m) = 0.45 \cdot \text{BM25}_{\text{norm}}(m) + 0.30 \cdot \text{Activation}(m) + 0.15 \cdot \text{Recency}(m) + 0.10 \cdot \text{EpistemicTrust}(m)$$
+- **With lexical `query` (`has_lexical == true`):**
+  $$\text{Score}(m) = 0.45 \cdot \text{BM25}_{\text{norm}}(m) + 0.30 \cdot \text{Activation}(m) + 0.15 \cdot \text{Recency}(m) + 0.10 \cdot \text{EpistemicTrust}(m)$$
+- **Without lexical `query` (`has_lexical == false`):**
+  $$\text{Score}(m) = 0.50 \cdot \text{Activation}(m) + 0.30 \cdot \text{Recency}(m) + 0.20 \cdot \text{EpistemicTrust}(m)$$
 
 - **$\text{BM25}_{\text{norm}}$**: Saturation normalized (`score / (score + 2.0)`) lexical relevance (`0` if filter-only query).
 - **$\text{Activation}$**: Bounded noisy-OR spreading activation energy from Stage 2.
 - **$\text{Recency}$**: Exponential half-life decay $\exp(-\ln(2) \cdot \Delta t / H_{\text{half}})$ (`Fact`/`Decision`/`Procedure`: 60d, `Pitfall`/`Task`: 45d, `Observation`/`SessionDigest`: 21d), using the cursor-pinned `now_ms` across paginated pages.
-- **$\text{EpistemicTrust}$**: Base `0.5` + `0.15 * min(corroborations, 3)` + `0.10` if `user_demanded`; `-0.25` if `Contested`.
+- **$\text{EpistemicTrust}$**: `Active = 0.50`, `Verified = 0.55 + 0.15 * min(corroborations, 3)`, `Contested = 0.25`, `Superseded`/`Resolved = 0.20`, `Retracted = 0.0`, plus `+0.10` when `user_demanded && state.is_live()` (clamped `[0.0, 1.0]`).
 
 ---
 

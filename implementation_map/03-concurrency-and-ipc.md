@@ -13,7 +13,7 @@ Canonical specification for lock-free parallel reads, non-blocking parallel writ
        │      ├── SurrealKV MVCC Snapshot (seq pin)
        │      ├── Tantivy IndexReader Searcher (immutable segments)
        │      ├── Hot Delta Inverted Buffer (lock-free recent writes)
-       │      └── Hot Graph & EffectiveState Cache (lock-free concurrent map + ArcSwap slices)
+       │      └── Hot Graph & EffectiveState Cache (lock-free DashMap shards + EdgeBucket adjacency)
        │
        └──► WRITES (Non-blocking parallel commits)
               ├── 1. Validate size/secrets & generate unique ULID
@@ -36,7 +36,7 @@ Canonical specification for lock-free parallel reads, non-blocking parallel writ
 
 ## 3. Why Parallel Writes Never Block Each Other
 
-1. **Disjoint Key Guarantee & Striped Auto-Dedup:** Because every `MemoryItem` and `EdgeAssertion` uses a fresh monotonic ULID, all `KvBackend` mutations target brand-new composite keys with zero OCC key collisions. Auto-capture duplicate suppression (`CaptureMode::Auto`) coordinates concurrent identical writes through a **64-stripe async mutex** keyed by `(ns_hash, content_hash)` so identical concurrent writes cannot bypass dedup via TOCTOU while distinct memories stay fully parallel.
+1. **Disjoint Key Guarantee & Striped Auto-Dedup:** Because every `MemoryItem` and `EdgeAssertion` uses a fresh monotonic ULID, all `KvBackend` mutations target brand-new composite keys with zero OCC key collisions. Auto-capture duplicate suppression (`CaptureMode::Auto`) coordinates concurrent writes in the same namespace through a **64-stripe async mutex** keyed by namespace hash so identical concurrent writes cannot bypass dedup via TOCTOU while distinct namespaces stay fully parallel.
 2. **Decoupled Tantivy Commits & Outbox Eviction:**
    - Committed `KvBackend` items are immediately inserted into `HotDeltaBuffer` — using mini inverted token postings (`token -> HashSet<MemoryId>`) plus `tags` / `namespace` / `kind` / `date` filters so hot reads avoid linear full-buffer scans — and queued to the background **Tantivy Micro-Batcher**.
    - After `Tantivy` commits (`50ms` / `256` items), evicted batch IDs are removed atomically via `HotDeltaBuffer::evict_ids` (even concurrently with `rebuild_fts`, preserving newer writes!) and drained from `0x0Cftspend:`.

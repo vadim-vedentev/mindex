@@ -4,7 +4,7 @@ Local engineering rules and navigation guide for AI coding agents working in `/h
 
 ## 1. Authoritative Implementation Map (Single Source of Truth)
 
-- **Entry Point & Roadmap:** Always start at [`implementation_map/index.md`](implementation_map/index.md) to check workspace architecture, project phases, dependencies, and acceptance criteria.
+- **Entry Point & Roadmap:** Always start at [`implementation_map/index.md`](implementation_map/index.md) (workspace index) and [`implementation_map/system.md`](implementation_map/system.md) (system context, invariants, topology, metrics, and compromises) before modifying code.
 - **Unique Implementation Details Rule:** **Always write unique implementation details into dedicated `.md` files under `implementation_map/`**.
   - `implementation_map/` is the single source of truth for design and implementation details; do not maintain separate duplicate plans or embed lengthy subsystem specs in `AGENTS.md`.
   - When adding or modifying a subsystem, protocol behavior, or architectural decision, update its dedicated file in `implementation_map/<topic>.md` and ensure it is linked from [`implementation_map/index.md`](implementation_map/index.md).
@@ -12,6 +12,7 @@ Local engineering rules and navigation guide for AI coding agents working in `/h
 ### Current Implementation Map
 
 - [`implementation_map/index.md`](implementation_map/index.md) — Workspace overview, approved decisions, phased roadmap, and module index.
+- [`implementation_map/system.md`](implementation_map/system.md) — System context, boundaries, core invariants, crate/runtime topology, targets/metrics, compromises, and cross-cutting risks.
 - [`implementation_map/01-memory-model-and-systematic.md`](implementation_map/01-memory-model-and-systematic.md) — Memory item schema, ULID identity, context-window budgets, typed references, and the Two-Axis Epistemic & Associative Systematic.
 - [`implementation_map/02-storage-engine-and-layout.md`](implementation_map/02-storage-engine-and-layout.md) — Local database engine (`SurrealKV` + `Tantivy`), conflict-free composite keyspace layout, and index recovery.
 - [`implementation_map/03-concurrency-and-ipc.md`](implementation_map/03-concurrency-and-ipc.md) — Lock-free parallel reads, non-blocking parallel writes, immediate read-your-writes delta buffer, and multi-process UDS auto-broker.

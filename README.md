@@ -88,8 +88,8 @@ Measured via `cargo run -p mindex-mcp --example bench --release --offline` (`Cap
 
 | Workload | Concurrency | Throughput | Latency (`p50` / `p99`) |
 | --- | --- | --- | --- |
-| Parallel writes (`eventual`, 800 items) | 1 / 4 / 8 / 16 tasks | `18,420.1` / `41,305.3` / `44,338.6` / `43,682.1` ops/s | `0.16ms` / `0.52ms` (8 tasks); `0.21ms` / `1.73ms` (16 tasks) |
-| Parallel writes (`immediate`, 200 items) | 8 tasks | `72,621.4` ops/s | `0.08ms` / `0.25ms` |
-| Point lookups (`MemoryStore::get`, 20k ops) | 1 / 4 / 8 / 16 tasks | `941,762.1` / `2,398,972.7` / `4,269,957.8` / `3,656,912.2` ops/s | `1.0us` / `2.0us` (8 tasks) |
-| Hybrid queries (BM25 + 2-hop graph + budget pack) | 1 / 4 / 8 / 16 tasks | `744.1` / `2,317.1` / `2,711.9` / `2,735.4` QPS | `2.85ms` / `3.68ms` (16 tasks) |
-| Mixed readers + active writers | 8 readers + 4 writers | `2,561.3` QPS / `20,294.7` ops/s | readers `2.92ms` / `5.56ms`; writers `0.08ms` / `2.00ms` |
+| Parallel writes (`eventual`, 800 items) | 1 / 4 / 8 / 16 tasks | `14,624.3` / `43,047.3` / `54,100.4` / `57,965.0` ops/s | `0.10ms` / `0.50ms` (8 tasks); `0.17ms` / `1.20ms` (16 tasks) |
+| Parallel writes (`immediate`, 200 items) | 8 tasks | `55,287.8` ops/s | `0.11ms` / `0.36ms` |
+| Point lookups (`MemoryStore::get`, 20k ops) | 1 / 4 / 8 / 16 tasks | `829,021.3` / `1,798,921.9` / `2,266,967.6` / `3,058,045.1` ops/s | `2.0us` / `2.0us` (8 tasks) |
+| Hybrid queries (BM25 + 2-hop graph + budget pack) | 1 / 4 / 8 / 16 tasks | `575.5` / `2,095.3` / `2,306.4` / `2,475.7` QPS | `3.09ms` / `4.44ms` (16 tasks) |
+| Mixed readers + active writers | 8 readers + 4 writers | `2,270.4` QPS / `16,532.4` ops/s | readers `3.09ms` / `6.34ms`; writers `0.09ms` / `1.70ms` |

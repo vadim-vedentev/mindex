@@ -19,11 +19,12 @@ Canonical specification for `mindex-mcp` protocol compliance, tools, resources, 
      - Strict JSON-RPC framing on `stdout`, diagnostics via `tracing` strictly to `stderr`.
      - Backed automatically by the `LinesCodec` UDS Auto-Broker (`03-concurrency-and-ipc.md`) with `allow_external_paths = true` for trusted local CLI/stdio workflows.
 3. **Response Caching Metadata (`_meta["io.modelcontextprotocol/cache"]`):**
-   - Tool/resource/prompt list responses (`tools/list`, `resources/list`, `prompts/list`): `ttlMs: 300_000, cacheScope: "private"`.
+   - `tools/list`, `resources/templates/list`, `prompts/list`: `ttlMs: 300_000, cacheScope: "private"`.
+   - `resources/list` (dynamic stats & top namespaces snapshot): `ttlMs: 5_000, cacheScope: "private"`.
    - Immutable single-item resource reads (`mindex://memory/{id}`): `ttlMs: 86_400_000, cacheScope: "private"`.
    - Mutable/dynamic queries & graph views (`memory_query`, `mindex://namespace/.../recent`, `mindex://memory/{id}/graph`): `ttlMs: 0`.
 4. **Tasks Extension (`sep-2663`) & MRTR:**
-   - Long-running maintenance (`memory_maintain` full FTS rebuild / bulk JSONL import) returns a trackable MCP Task (`tasks/get`, `tasks/update`).
+   - Long-running maintenance (`memory_maintain` with `async_task: true` when client capabilities advertise Tasks support) returns a trackable MCP Task (`tasks/get`, `tasks/update`, `tasks/cancel`).
    - Optional Multi Round-Trip Request (MRTR / Elicitation) confirmation hook ONLY when `require_confirmation: true` is passed for destructive-semantic operations (e.g., retracting a high-trust `Verified` memory); automatic agent writes are never blocked by interactive prompts.
 
 ---
@@ -43,11 +44,11 @@ Designed for **zero-friction automatic capture** and **explicit user demand**:
     - `relations`: `{ target_id, kind: EdgeKind, rationale? }[]`
   - `capture_mode`: `"auto" | "explicit"` *(default `"auto"`)*
   - `session_id` / `agent`: optional top-level defaults applied to all items in the batch.
-- **Output:** `{ stored: [{ id, created_at_ms, namespace, deduplicated_of?, effective_state }], warnings: string[] }`.
+- **Output:** `{ stored: [{ id, kind, created_at_ms, namespace, deduplicated_of?, edges_created, effective_state }], warnings: string[] }` *(includes soft-body warnings when a newly stored `body` exceeds `SOFT_BODY_BYTES = 2048` bytes and dedup suppression warnings)*.
 
 ### 2.2 `memory_get` — Fetch by ID(s)
-- **Inputs:** `ids: MemoryId | MemoryId[]`, `include_relations: bool` (default `true`), `include_history: bool` (default `false`), `follow_supersedes: bool` (default `false`), `as_of: Option<DateTime>`.
-- **Output:** Full `MemoryItem`(s), `EffectiveState`, typed edges, and references.
+- **Inputs:** `ids: MemoryId | MemoryId[]`, `include_relations: bool` (default `true`), `include_history: bool` (default `false`), `follow_supersedes: bool` (default `false`), `as_of: Option<DateTime>`, `neighbor_depth: Option<u8>` (`0..=2`, default `0`).
+- **Output:** `{ memories: [...], count }` containing full `MemoryItem`(s), `EffectiveState`, typed edges, references, and optional lineage/neighbor views.
 
 ### 2.3 `memory_query` — Associative & Filtered Recall
 - **Inputs:**
@@ -55,7 +56,7 @@ Designed for **zero-friction automatic capture** and **explicit user demand**:
   - `seed_id`: optional `MemoryId` (associative seed even without keywords)
   - `namespace`: optional prefix filter (`include_sub_namespaces: bool`, default `true`)
   - `reference`: optional `{ kind?, value }` (e.g., git SHA prefix, file path, session ID)
-  - `date_from` / `date_to`: optional RFC-3339 or relative offset (`"-7d"`, `"-24h"`)
+  - `date_from` / `date_to` / `as_of`: optional RFC-3339 or relative offset (`"-7d"`, `"-24h"`)
   - `kinds` / `tags` / `status_filter` (`"active_only" | "include_inactive" | "contested_only" | "tasks_open"`)
   - `associate_depth`: `0..=3` (default `1`)
   - `follow_supersedes`: `bool` (default `true`)
@@ -64,9 +65,9 @@ Designed for **zero-friction automatic capture** and **explicit user demand**:
 - **Output:** Ranked results with `MemoryCard`/full body (plus 1-hop `edges` in `full`), `effective_state`, `score`, `association_reasons`, `supersedes_matched`, `estimated_tokens`, `truncated`, `next_cursor` (invalid cursor maps to JSON-RPC `INVALID_PARAMS`).
 
 ### 2.4 `memory_link` — Immutable Epistemic / Associative Assertion
-- **Inputs:** `from_id: MemoryId` *(or inline `rationale` creating an assertion-only edge)*, `to_id: MemoryId`, `kind: EdgeKind` (`supersedes`, `retracts`, `resolves`, `refines`, `corroborates`, `contradicts`, `scopes`, `depends_on`, `caused_by`, `leads_to`, `relates_to`), `rationale?: String`, `session_id?: String`, `references?: RefTarget[]`.
-- Validates argument shape (`from_id`, `to_id`, self-link guard, rationale/namespace) and RAM `node_meta` / `effective_state` existence *before* triggering optional MRTR confirmation, avoiding wasted round-trips and disk seeks.
-- **Output:** `{ edge_id, created_at_ms, target_new_state }`.
+- **Inputs:** `from_id?: MemoryId` *(or inline `rationale` creating an assertion-only anchor memory)*, `to_id: MemoryId`, `kind: EdgeKind` (`supersedes`, `retracts`, `resolves`, `refines`, `merges`, `splits_from`, `corroborates`, `contradicts`, `scopes`, `depends_on`, `caused_by`, `leads_to`, `relates_to`), `rationale?: String`, `session_id?: String`, `namespace?: String`, `references?: RefTarget[]` *(only permitted when `from_id` is omitted for inline anchor creation)*, `require_confirmation?: bool` (default `false`).
+- Validates argument shape (`from_id`, `to_id`, self-link guard, rejecting `from_id` + non-empty `references` as `invalid_link_args`, inline rationale/namespace) and RAM `node_meta` / `effective_state` existence *before* triggering optional MRTR confirmation, avoiding wasted round-trips and disk seeks.
+- **Output:** `{ edge_id, from_id, to_id, kind, created_at_ms, target_new_state }`.
 
 ### 2.5 `memory_context` — Single-Call Session Bootstrap
 - **Inputs:** `namespace?: String`, `session_id?: String`, `git_branch?: String`, `active_files?: String[]`, `task_hint?: String`, `max_tokens?: usize` (default `1800`).
@@ -77,24 +78,24 @@ Designed for **zero-friction automatic capture** and **explicit user demand**:
 - **Output:** Namespace tree with active/superseded/contested counts and last-write timestamp.
 
 ### 2.7 `memory_maintain` — Maintenance, Snapshot Export/Import & Diagnostics
-- **Inputs:** `action: "stats" | "scrub" | "rebuild_fts" | "export_jsonl" | "import_jsonl"`, `path?: String`.
-- `"scrub"` delegates to `store.scrub()`, returning `scanned_items`, `scanned_edges`, and structured `findings` (secret leaks, invalid payloads, dangling edge endpoints).
+- **Inputs:** `action: "stats" | "scrub" | "rebuild_fts" | "export_jsonl" | "import_jsonl"`, `path?: String`, `async_task?: bool` (default `false`).
+- `"scrub"` delegates to `store.scrub()`, returning `scanned_items`, `scanned_edges`, and structured `findings` (secret leaks, invalid payloads, self/dangling edge endpoints).
 - `"export_jsonl"` / `"import_jsonl"` enforce strict `data_dir` containment when `allow_external_paths = false` (HTTP `/mcp`), while permitting arbitrary paths on trusted local CLI/UDS transports (`allow_external_paths = true`).
-- Supports MCP Tasks (`sep-2663`) for non-blocking background execution on rebuild/import/export.
+- Supports MCP Tasks (`sep-2663`) when `async_task: true` and client Tasks capability is advertised.
 
 ---
 
 ## 3. MCP Resources & Prompts
 
 ### Resources (`resources/list` & `resources/templates/list`)
-- `mindex://memory/{id}` — Readonly memory document (JSON or compact Markdown)
+- `mindex://memory/{id}` — Readonly memory document (JSON)
 - `mindex://memory/{id}/graph` — 1–2 hop lineage & epistemic neighborhood
 - `mindex://namespace/{domain}/recent` — Latest active memories under domain
 - `mindex://session/{session_id}` — Memories & assertions anchored to an agent session
 - `mindex://git/{oid}` — Memories anchored to a git commit/branch/file revision
 
 ### Prompts (`prompts/list`)
-- `mindex_session_bootstrap` — Calls `memory_context` with workspace namespace, git branch, and active files before planning.
+- `mindex_session_bootstrap` — Accepts optional `namespace`, `session_id`, and `task_hint` and guides calling `memory_context` before planning.
 - `mindex_capture_policy` — Guides automatic vs explicit capture hygiene during a session.
 - `mindex_session_wrapup` — Distills session outcomes into atomic memories, links `resolves`/`corroborates`/`supersedes`, and attaches session + git commit references.
 
@@ -103,10 +104,10 @@ Designed for **zero-friction automatic capture** and **explicit user demand**:
 ## 4. Automatic & User-Demanded Agent Capture Guardrails
 
 1. **Auto-Capture Deduplication (`capture_mode = "auto"`):**
-   - Step 1: Probe `0x09dedup:<ns_hash>:<content_hash>` -> exact duplicate active memory returns `deduplicated_of: existing_id` without creating bloat (optionally attaching a new `Session` reference / lightweight `Corroborates` if `reinforce: true`).
+   - Step 1: Probe in-RAM `HotGraphCache::dedup_exact` (coordinated by a 64-stripe `ns`-hash mutex) -> exact duplicate active memory returns `deduplicated_of: existing_id` without creating bloat.
    - Step 2: Check recent active items in the same namespace via 64-bit `simhash` (Hamming distance `<= 3`) -> flags near-duplicate to prevent runaway agent loop spam.
    - `capture_mode = "explicit"` (user asked "remember this") bypasses auto-suppression so explicit user intent is always persisted verbatim.
 2. **Secret & Credential Redaction Guard:**
-   - Fast compiled regex pre-write filter detects private key headers (`-----BEGIN ... PRIVATE KEY-----`), common API token prefixes (`sk-`, `sk_live_`/`rk_live_`, `ghp_`, `github_pat_`, `glpat-`, `AKIA...`, Bearer JWTs) across `summary`, `body`, normalized `tags`, and all `RefTarget` text fields (`RefTarget::visit_text_fields`), rejecting the write with a clear `SecretDetected` tool error instructing the agent to store non-secret references instead.
+   - Fast compiled regex pre-write filter detects private key headers (`-----BEGIN ... PRIVATE KEY-----`), API token prefixes (`sk-`, `sk_live_`/`rk_live_`, `ghp_`/`gho_`..., `github_pat_`, `glpat-`, `xox...` `slack_token`, `AKIA...`, Bearer JWTs) across `summary`, `body`, normalized `tags`, edge `rationale`, and all `RefTarget` text fields (`RefTarget::visit_text_fields`), rejecting the write with a clear `SecretDetected` tool error instructing the agent to store non-secret references instead.
 3. **Automatic Metadata Enrichment (Single Core Pass):**
    - `mindex_core::validate_and_build` automatically injects `RefTarget::Session` if `source.session_id` is present and not already attached, while normalizing `tags` and lowercase `namespace` slugs.
