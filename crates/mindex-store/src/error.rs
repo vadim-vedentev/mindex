@@ -34,6 +34,12 @@ pub enum StoreError {
     #[error("corrupt index key under prefix {0}")]
     CorruptKey(&'static str),
 
+    #[error("corrupt JSONL line {line}: {message}")]
+    InvalidImportLine { line: usize, message: String },
+
+    #[error("FTS micro-batch failed: {0}")]
+    FtsBatchFailed(String),
+
     #[error("background indexer channel closed")]
     IndexerClosed,
 

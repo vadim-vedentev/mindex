@@ -1,18 +1,24 @@
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use mindex_core::{
-    CaptureMode, CompactEdge, EdgeAssertion, EffectiveState, MemoryId, MemoryItem, MemoryKind,
-    Namespace, RefTarget, fold_effective_state, hamming_distance,
+    BOOST_BODY, BOOST_REFS, BOOST_SUMMARY, BOOST_TAGS, CaptureMode, CompactEdge, EdgeAssertion,
+    EffectiveState, EpistemicAccumulator, MemoryCard, MemoryId, MemoryItem, MemoryKind, Namespace,
+    RefTarget, fold_effective_state, hamming_distance,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use xxhash_rust::xxh3::xxh3_64;
 
-const MAX_RECENT_SIMHASH_PER_NS: usize = 64;
+pub use mindex_core::tokenize_code_ident;
 
-/// Compact node metadata kept in RAM for sub-microsecond filtering and graph traversal.
+const MAX_RECENT_SIMHASH_PER_NS: usize = 64;
+const MAX_REF_PEERS_PER_KEY: usize = 128;
+const MAX_EXACT_DEDUP_IDS: usize = 4;
+const EDGE_HASH_THRESHOLD: usize = 16;
+
+/// Compact node metadata kept in RAM for sub-microsecond filtering, cards, and graph traversal.
 #[derive(Debug, Clone)]
 pub struct CompactNodeMeta {
     pub id: MemoryId,
@@ -21,6 +27,7 @@ pub struct CompactNodeMeta {
     pub kind: MemoryKind,
     pub simhash: u64,
     pub user_demanded: bool,
+    pub summary: Arc<str>,
     pub references: Vec<RefTarget>,
     pub tags: Vec<String>,
 }
@@ -86,15 +93,69 @@ impl NsStatsCounters {
     }
 }
 
-/// Lock-free in-memory graph, state, reference-bridge, and dedup cache.
+#[derive(Debug, Default)]
+struct EdgeBucket {
+    edges: Vec<CompactEdge>,
+    seen: Option<HashSet<MemoryId>>,
+}
+
+impl EdgeBucket {
+    fn contains(&self, edge_id: MemoryId) -> bool {
+        if let Some(ref set) = self.seen {
+            set.contains(&edge_id)
+        } else {
+            self.edges.iter().any(|e| e.edge_id == edge_id)
+        }
+    }
+
+    fn push(&mut self, rec: CompactEdge) -> bool {
+        if self.contains(rec.edge_id) {
+            return false;
+        }
+        self.edges.push(rec);
+        if let Some(ref mut set) = self.seen {
+            set.insert(rec.edge_id);
+        } else if self.edges.len() >= EDGE_HASH_THRESHOLD {
+            self.seen = Some(self.edges.iter().map(|e| e.edge_id).collect());
+        }
+        true
+    }
+}
+
+#[derive(Debug, Default)]
+struct RefPeerBucket {
+    ids: VecDeque<MemoryId>,
+    truncated: bool,
+}
+
+impl RefPeerBucket {
+    fn push(&mut self, id: MemoryId) {
+        if self.ids.contains(&id) {
+            return;
+        }
+        self.ids.push_back(id);
+        if self.ids.len() > MAX_REF_PEERS_PER_KEY {
+            self.ids.pop_front();
+            self.truncated = true;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct NodeEpistemic {
+    acc: EpistemicAccumulator,
+    state: EffectiveState,
+}
+
+/// Lock-free in-memory graph, O(1) epistemic state, bounded reference-bridge, and dedup cache.
 pub struct HotGraphCache {
     nodes: DashMap<MemoryId, Arc<CompactNodeMeta>>,
-    edges_out: DashMap<MemoryId, Arc<[CompactEdge]>>,
-    edges_in: DashMap<MemoryId, Arc<[CompactEdge]>>,
-    states: DashMap<MemoryId, EffectiveState>,
-    ref_peers: DashMap<(u8, String), Arc<[MemoryId]>>,
-    dedup_exact: DashMap<(u64, u64), MemoryId>,
-    ns_recent_simhash: DashMap<Namespace, Vec<(MemoryId, u64)>>,
+    edges_out: DashMap<MemoryId, EdgeBucket>,
+    edges_in: DashMap<MemoryId, EdgeBucket>,
+    epistemic: DashMap<MemoryId, NodeEpistemic>,
+    ref_peers: DashMap<(u8, String), RefPeerBucket>,
+    dedup_exact: DashMap<(u64, u64), Vec<MemoryId>>,
+    ns_recent_simhash: DashMap<Namespace, VecDeque<(MemoryId, u64)>>,
     ns_stats: DashMap<Namespace, NsStatsCounters>,
 }
 
@@ -111,7 +172,7 @@ impl HotGraphCache {
             nodes: DashMap::new(),
             edges_out: DashMap::new(),
             edges_in: DashMap::new(),
-            states: DashMap::new(),
+            epistemic: DashMap::new(),
             ref_peers: DashMap::new(),
             dedup_exact: DashMap::new(),
             ns_recent_simhash: DashMap::new(),
@@ -130,33 +191,63 @@ impl HotGraphCache {
     }
 
     #[must_use]
+    pub fn contains_edge(&self, from: MemoryId, edge_id: MemoryId) -> bool {
+        self.edges_out
+            .get(&from)
+            .is_some_and(|bucket| bucket.contains(edge_id))
+    }
+
+    #[must_use]
     pub fn node_meta(&self, id: MemoryId) -> Option<Arc<CompactNodeMeta>> {
         self.nodes.get(&id).map(|v| Arc::clone(v.value()))
+    }
+
+    /// Builds a compact `MemoryCard` directly from RAM metadata without disk/VLog reads.
+    #[must_use]
+    pub fn card(&self, id: MemoryId, as_of_ms: Option<u64>) -> Option<MemoryCard> {
+        let meta = self.nodes.get(&id)?;
+        Some(MemoryCard {
+            id: meta.id,
+            created_at_ms: meta.created_at_ms,
+            namespace: meta.namespace.clone(),
+            kind: meta.kind,
+            effective_state: self.effective_state(id, as_of_ms),
+            summary: meta.summary.as_ref().to_owned(),
+            tags: meta.tags.clone(),
+            ref_count: meta.references.len(),
+            body: None,
+            references: Vec::new(),
+            edges: Vec::new(),
+        })
     }
 
     #[must_use]
     pub fn effective_state(&self, id: MemoryId, as_of_ms: Option<u64>) -> EffectiveState {
         if let Some(cutoff) = as_of_ms {
-            let incoming = self.edges_in(id);
-            return fold_effective_state(&incoming, Some(cutoff));
+            return self
+                .edges_in
+                .get(&id)
+                .map_or(EffectiveState::Active, |bucket| {
+                    fold_effective_state(&bucket.edges, Some(cutoff))
+                });
         }
-        self.states
+        self.epistemic
             .get(&id)
-            .map_or(EffectiveState::Active, |v| v.value().clone())
+            .map_or(EffectiveState::Active, |v| v.state.clone())
     }
 
     #[must_use]
-    pub fn edges_out(&self, id: MemoryId) -> Arc<[CompactEdge]> {
+    pub fn edges_out(&self, id: MemoryId) -> Vec<CompactEdge> {
         self.edges_out
             .get(&id)
-            .map_or_else(|| Arc::from([]), |v| Arc::clone(v.value()))
+            .map_or_else(Vec::new, |bucket| bucket.edges.clone())
     }
 
     #[must_use]
-    pub fn edges_in(&self, id: MemoryId) -> Arc<[CompactEdge]> {
+    pub fn edges_in(&self, id: MemoryId) -> Vec<CompactEdge> {
         self.edges_in
             .get(&id)
-            .map_or_else(|| Arc::from([]), |v| Arc::clone(v.value()))
+            .map_or_else(Vec::new, |bucket| bucket.edges.clone())
     }
 
     /// Probes active memories in `namespace` for an exact or near-duplicate (`simhash` <= `max_hamming`).
@@ -169,10 +260,11 @@ impl HotGraphCache {
         max_hamming: u32,
     ) -> Option<MemoryId> {
         let ns_hash = xxh3_64(ns.as_str().as_bytes());
-        if let Some(existing) = self.dedup_exact.get(&(ns_hash, content_hash)) {
-            let id = *existing.value();
-            if self.effective_state(id, None).is_live() {
-                return Some(id);
+        if let Some(existing_list) = self.dedup_exact.get(&(ns_hash, content_hash)) {
+            for &id in existing_list.iter().rev() {
+                if self.effective_state(id, None).is_live() {
+                    return Some(id);
+                }
             }
         }
         if max_hamming == 0 {
@@ -192,6 +284,7 @@ impl HotGraphCache {
 
     /// Inserts a newly persisted (or recovered) `MemoryItem` into RAM indexes.
     pub fn insert_item(&self, item: &MemoryItem) {
+        let is_new = !self.nodes.contains_key(&item.id);
         let meta = Arc::new(CompactNodeMeta {
             id: item.id,
             created_at_ms: item.created_at_ms,
@@ -199,61 +292,57 @@ impl HotGraphCache {
             kind: item.kind,
             simhash: item.simhash,
             user_demanded: matches!(item.source.mode, CaptureMode::Explicit),
+            summary: Arc::from(item.summary.as_str()),
             references: item.references.clone(),
             tags: item.tags.clone(),
         });
         self.nodes.insert(item.id, meta);
 
-        // Initialize state if no incoming edges arrived earlier during recovery.
-        let initial_state = self
-            .edges_in
-            .get(&item.id)
-            .map_or(EffectiveState::Active, |edges| {
-                fold_effective_state(edges.value(), None)
-            });
-        self.states.insert(item.id, initial_state.clone());
+        let initial_state = self.epistemic.entry(item.id).or_default().state.clone();
 
-        // Reference co-occurrence index.
+        // Reference co-occurrence index (bounded newest peers per canonical ref key).
         for r in &item.references {
             let key = r.canonical_index_key();
-            self.ref_peers
-                .entry(key)
-                .and_modify(|slice| {
-                    if !slice.contains(&item.id) {
-                        let mut next = Vec::with_capacity(slice.len() + 1);
-                        next.extend_from_slice(slice);
-                        next.push(item.id);
-                        *slice = Arc::from(next);
-                    }
-                })
-                .or_insert_with(|| Arc::from([item.id]));
+            self.ref_peers.entry(key).or_default().push(item.id);
         }
 
         // Exact & SimHash dedup tracking.
         let ns_hash = xxh3_64(item.namespace.as_str().as_bytes());
         self.dedup_exact
-            .insert((ns_hash, item.content_hash), item.id);
+            .entry((ns_hash, item.content_hash))
+            .and_modify(|list| {
+                if !list.contains(&item.id) {
+                    list.push(item.id);
+                    if list.len() > MAX_EXACT_DEDUP_IDS {
+                        list.remove(0);
+                    }
+                }
+            })
+            .or_insert_with(|| vec![item.id]);
+
         self.ns_recent_simhash
             .entry(item.namespace.clone())
             .and_modify(|list| {
-                list.push((item.id, item.simhash));
-                if list.len() > MAX_RECENT_SIMHASH_PER_NS {
-                    let drop_n = list.len() - MAX_RECENT_SIMHASH_PER_NS;
-                    list.drain(..drop_n);
+                if !list.iter().any(|(id, _)| *id == item.id) {
+                    list.push_back((item.id, item.simhash));
+                    if list.len() > MAX_RECENT_SIMHASH_PER_NS {
+                        list.pop_front();
+                    }
                 }
             })
-            .or_insert_with(|| vec![(item.id, item.simhash)]);
+            .or_insert_with(|| VecDeque::from([(item.id, item.simhash)]));
 
-        // Namespace stats update.
-        let counters = self.ns_stats.entry(item.namespace.clone()).or_default();
-        counters.total_items.fetch_add(1, Ordering::Relaxed);
-        counters.bump_state(&initial_state, 1);
-        let _ = counters
-            .last_created_ms
-            .fetch_max(item.created_at_ms, Ordering::Relaxed);
+        if is_new {
+            let counters = self.ns_stats.entry(item.namespace.clone()).or_default();
+            counters.total_items.fetch_add(1, Ordering::Relaxed);
+            counters.bump_state(&initial_state, 1);
+            let _ = counters
+                .last_created_ms
+                .fetch_max(item.created_at_ms, Ordering::Relaxed);
+        }
     }
 
-    /// Inserts an immutable `EdgeAssertion` into outbound/inbound adjacency and updates `EffectiveState`.
+    /// Inserts an immutable `EdgeAssertion` into outbound/inbound adjacency and updates `EffectiveState` in O(1).
     pub fn insert_edge(&self, edge: &EdgeAssertion) -> EffectiveState {
         let out_rec = CompactEdge {
             edge_id: edge.id,
@@ -262,17 +351,7 @@ impl HotGraphCache {
             created_at_ms: edge.created_at_ms,
             outbound: true,
         };
-        self.edges_out
-            .entry(edge.from)
-            .and_modify(|slice| {
-                if !slice.iter().any(|e| e.edge_id == edge.id) {
-                    let mut next = Vec::with_capacity(slice.len() + 1);
-                    next.extend_from_slice(slice);
-                    next.push(out_rec);
-                    *slice = Arc::from(next);
-                }
-            })
-            .or_insert_with(|| Arc::from([out_rec]));
+        let _ = self.edges_out.entry(edge.from).or_default().push(out_rec);
 
         let in_rec = CompactEdge {
             edge_id: edge.id,
@@ -281,32 +360,26 @@ impl HotGraphCache {
             created_at_ms: edge.created_at_ms,
             outbound: false,
         };
-        let new_state = {
-            let mut entry = self
-                .edges_in
-                .entry(edge.to)
-                .or_insert_with(|| Arc::from([]));
-            if !entry.value().iter().any(|e| e.edge_id == edge.id) {
-                let mut next = Vec::with_capacity(entry.value().len() + 1);
-                next.extend_from_slice(entry.value());
-                next.push(in_rec);
-                *entry.value_mut() = Arc::from(next);
-            }
-            fold_effective_state(entry.value(), None)
+        let inserted = self.edges_in.entry(edge.to).or_default().push(in_rec);
+        if !inserted {
+            return self.effective_state(edge.to, None);
+        }
+
+        let (old_state, new_state) = {
+            let mut epi = self.epistemic.entry(edge.to).or_default();
+            let prev = epi.state.clone();
+            epi.acc
+                .record_incoming(edge.id, edge.from, edge.kind, edge.created_at_ms);
+            epi.state = epi.acc.effective_state();
+            (prev, epi.state.clone())
         };
 
-        let old_state = self.states.insert(edge.to, new_state.clone());
-        if let Some(node) = self.nodes.get(&edge.to)
+        if old_state != new_state
+            && let Some(node) = self.nodes.get(&edge.to)
             && let Some(stats) = self.ns_stats.get(&node.namespace)
         {
-            if let Some(ref prev) = old_state {
-                if prev != &new_state {
-                    stats.bump_state(prev, -1);
-                    stats.bump_state(&new_state, 1);
-                }
-            } else {
-                stats.bump_state(&new_state, 1);
-            }
+            stats.bump_state(&old_state, -1);
+            stats.bump_state(&new_state, 1);
         }
         new_state
     }
@@ -327,9 +400,8 @@ impl HotGraphCache {
         for ref_target in &meta.references {
             let key = ref_target.canonical_index_key();
             if let Some(peers) = self.ref_peers.get(&key) {
-                // Take newest peers first.
                 let mut count = 0_usize;
-                for &peer_id in peers.value().iter().rev() {
+                for &peer_id in peers.ids.iter().rev() {
                     if count >= cap_per_ref {
                         break;
                     }
@@ -341,6 +413,45 @@ impl HotGraphCache {
             }
         }
         out
+    }
+
+    /// Matches canonical reference keys in RAM (`(kind_byte, canonical_key)`) by optional kind
+    /// and case-insensitive substring, returning newest cached peers plus truncation flag.
+    #[must_use]
+    pub fn matching_ref_keys(
+        &self,
+        ref_kind: Option<u8>,
+        needle_lower: &str,
+        cap_peers: usize,
+    ) -> Vec<(u8, String, Vec<MemoryId>, bool)> {
+        let mut out = Vec::new();
+        for entry in &self.ref_peers {
+            let (kind, canon) = entry.key();
+            if ref_kind.is_some_and(|k| k != *kind) {
+                continue;
+            }
+            if !needle_lower.is_empty() && !canon.to_ascii_lowercase().contains(needle_lower) {
+                continue;
+            }
+            let bucket = entry.value();
+            let peers: Vec<MemoryId> = bucket.ids.iter().rev().take(cap_peers).copied().collect();
+            let truncated = bucket.truncated || cap_peers > bucket.ids.len();
+            out.push((*kind, canon.clone(), peers, bucket.truncated && truncated));
+        }
+        out
+    }
+
+    /// Lists all active namespaces matching `prefix` (exact or child hierarchy).
+    #[must_use]
+    pub fn matching_namespaces(&self, prefix: &Namespace) -> Vec<Namespace> {
+        let mut list: Vec<Namespace> = self
+            .ns_stats
+            .iter()
+            .filter(|entry| entry.key().matches_prefix(prefix))
+            .map(|entry| entry.key().clone())
+            .collect();
+        list.sort();
+        list
     }
 
     #[must_use]
@@ -356,58 +467,6 @@ impl HotGraphCache {
     }
 }
 
-/// Tokenizes text identically for both Tantivy's `code_ident` analyzer and `HotDeltaBuffer`.
-#[must_use]
-pub fn tokenize_code_ident(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-
-    for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            current.push(ch);
-        } else if !current.is_empty() {
-            push_ident_tokens(&current, &mut out);
-            current.clear();
-        }
-    }
-    if !current.is_empty() {
-        push_ident_tokens(&current, &mut out);
-    }
-    out
-}
-
-fn push_ident_tokens(ident: &str, out: &mut Vec<String>) {
-    let full = ident.to_ascii_lowercase();
-    if !full.is_empty() && full.len() <= 80 {
-        out.push(full.clone());
-    }
-
-    // Split on '_' and camelCase boundaries to produce sub-tokens when compound.
-    let mut sub_tokens = Vec::new();
-    for part in ident.split('_').filter(|p| !p.is_empty()) {
-        let mut buf = String::new();
-        let mut prev_lower = false;
-        for ch in part.chars() {
-            if ch.is_uppercase() && prev_lower && !buf.is_empty() {
-                sub_tokens.push(buf.to_ascii_lowercase());
-                buf.clear();
-            }
-            buf.push(ch);
-            prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
-        }
-        if !buf.is_empty() {
-            sub_tokens.push(buf.to_ascii_lowercase());
-        }
-    }
-    if sub_tokens.len() > 1 {
-        for sub in sub_tokens {
-            if sub.len() <= 80 && sub != full {
-                out.push(sub);
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct PendingDoc {
     generation: u64,
@@ -415,12 +474,13 @@ struct PendingDoc {
     term_weights: HashMap<String, f32>,
 }
 
-/// Lock-free recent-writes lexical buffer guaranteeing immediate read-your-writes visibility
-/// before Tantivy's async micro-batcher commits segments to disk.
+/// Lock-free recent-writes lexical buffer with mini inverted postings index
+/// guaranteeing immediate read-your-writes visibility before Tantivy commits segments.
 pub struct HotDeltaBuffer {
     next_gen: AtomicU64,
     committed_gen: ArcSwap<u64>,
     docs: DashMap<MemoryId, PendingDoc>,
+    postings: DashMap<String, HashSet<MemoryId>>,
 }
 
 impl Default for HotDeltaBuffer {
@@ -436,34 +496,40 @@ impl HotDeltaBuffer {
             next_gen: AtomicU64::new(1),
             committed_gen: ArcSwap::from_pointee(0),
             docs: DashMap::new(),
+            postings: DashMap::new(),
         }
     }
 
-    /// Registers a newly committed `SurrealKV` item in the RAM lexical delta buffer
+    /// Registers a newly committed KV item in the RAM lexical delta buffer
     /// and returns its monotonic indexing generation.
     pub fn insert(&self, item: Arc<MemoryItem>) -> u64 {
         let generation = self.next_gen.fetch_add(1, Ordering::SeqCst);
         let mut term_weights: HashMap<String, f32> = HashMap::new();
 
         for tok in tokenize_code_ident(&item.summary) {
-            *term_weights.entry(tok).or_insert(0.0) += 2.5;
+            *term_weights.entry(tok).or_insert(0.0) += BOOST_SUMMARY;
         }
         for tok in tokenize_code_ident(&item.body) {
-            *term_weights.entry(tok).or_insert(0.0) += 1.0;
+            *term_weights.entry(tok).or_insert(0.0) += BOOST_BODY;
         }
         for tag in &item.tags {
             for tok in tokenize_code_ident(tag) {
-                *term_weights.entry(tok).or_insert(0.0) += 2.0;
+                *term_weights.entry(tok).or_insert(0.0) += BOOST_TAGS;
             }
         }
         for r in &item.references {
             for tok in tokenize_code_ident(&r.search_tokens()) {
-                *term_weights.entry(tok).or_insert(0.0) += 1.5;
+                *term_weights.entry(tok).or_insert(0.0) += BOOST_REFS;
             }
         }
 
+        let id = item.id;
+        for tok in term_weights.keys() {
+            self.postings.entry(tok.clone()).or_default().insert(id);
+        }
+
         self.docs.insert(
-            item.id,
+            id,
             PendingDoc {
                 generation,
                 item,
@@ -473,9 +539,29 @@ impl HotDeltaBuffer {
         generation
     }
 
+    /// Evicts specific committed `MemoryId`s from the delta buffer while preserving newer items.
+    pub fn evict_ids(&self, ids: &[MemoryId]) {
+        for &id in ids {
+            if let Some((_, doc)) = self.docs.remove(&id) {
+                for tok in doc.term_weights.keys() {
+                    if let Some(mut bucket) = self.postings.get_mut(tok) {
+                        bucket.remove(&id);
+                    }
+                    let _ = self.postings.remove_if(tok, |_, set| set.is_empty());
+                }
+            }
+        }
+    }
+
     pub fn evict_up_to(&self, committed_gen: u64) {
         self.committed_gen.store(Arc::new(committed_gen));
-        self.docs.retain(|_, doc| doc.generation > committed_gen);
+        let evicted: Vec<MemoryId> = self
+            .docs
+            .iter()
+            .filter(|entry| entry.value().generation <= committed_gen)
+            .map(|entry| *entry.key())
+            .collect();
+        self.evict_ids(&evicted);
     }
 
     #[must_use]
@@ -483,7 +569,8 @@ impl HotDeltaBuffer {
         self.docs.len()
     }
 
-    /// Searches pending uncommitted docs matching query tokens and metadata filters.
+    /// Searches pending uncommitted docs matching query tokens and metadata filters via mini postings.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn search(
         &self,
@@ -491,6 +578,7 @@ impl HotDeltaBuffer {
         namespace: Option<&Namespace>,
         include_sub_ns: bool,
         kinds: Option<&[MemoryKind]>,
+        tags: Option<&[String]>,
         date_from: Option<u64>,
         date_to: Option<u64>,
     ) -> Vec<(MemoryId, f32)> {
@@ -499,10 +587,32 @@ impl HotDeltaBuffer {
             return Vec::new();
         }
         let unique_tokens: HashSet<&str> = q_tokens.iter().map(String::as_str).collect();
-        let mut hits = Vec::new();
 
-        for entry in &self.docs {
-            let item = &entry.value().item;
+        let mut candidate_ids = HashSet::new();
+        for tok in &unique_tokens {
+            if let Some(bucket) = self.postings.get(*tok) {
+                candidate_ids.extend(bucket.iter().copied());
+            }
+        }
+        if candidate_ids.is_empty() {
+            return Vec::new();
+        }
+
+        let norm_tags: Vec<String> = tags
+            .map(|ts| {
+                ts.iter()
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut hits = Vec::new();
+        for id in candidate_ids {
+            let Some(doc) = self.docs.get(&id) else {
+                continue;
+            };
+            let item = &doc.item;
             if let Some(ns) = namespace {
                 let matched = if include_sub_ns {
                     item.namespace.matches_prefix(ns)
@@ -518,6 +628,13 @@ impl HotDeltaBuffer {
             {
                 continue;
             }
+            if !norm_tags.is_empty()
+                && !norm_tags
+                    .iter()
+                    .all(|req| item.tags.iter().any(|t| t == req))
+            {
+                continue;
+            }
             if date_from.is_some_and(|from| item.created_at_ms < from) {
                 continue;
             }
@@ -527,7 +644,7 @@ impl HotDeltaBuffer {
 
             let mut score = 0.0_f32;
             for tok in &unique_tokens {
-                if let Some(w) = entry.value().term_weights.get(*tok) {
+                if let Some(w) = doc.term_weights.get(*tok) {
                     // Saturating TF approximation aligned with Tantivy BM25 range.
                     score += (*w) / (*w + 1.5) * 3.0;
                 }

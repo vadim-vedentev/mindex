@@ -12,8 +12,11 @@ pub const PREFIX_DATE: u8 = 0x07;
 pub const PREFIX_TAG: u8 = 0x08;
 pub const PREFIX_DEDUP: u8 = 0x09;
 pub const PREFIX_META: u8 = 0x0A;
+pub const PREFIX_FTS_PENDING: u8 = 0x0C;
 
 pub const META_TANTIVY_WATERMARK: &[u8] = b"\x0Atantivy_watermark";
+pub const META_SCHEMA_VERSION: &[u8] = b"\x0Aschema_version";
+pub const SCHEMA_VERSION_V2: &[u8] = b"2";
 
 #[must_use]
 pub fn mem_key(id: MemoryId) -> Vec<u8> {
@@ -115,6 +118,41 @@ pub fn ns_children_prefix(ns: &Namespace) -> Vec<u8> {
     buf.push(PREFIX_NS);
     buf.extend_from_slice(ns.as_str().as_bytes());
     buf.push(b'/');
+    buf
+}
+
+#[must_use]
+pub fn ns_date_bounds(
+    ns: &Namespace,
+    date_from: Option<u64>,
+    date_to: Option<u64>,
+) -> (Vec<u8>, Vec<u8>) {
+    let exact = ns_exact_prefix(ns);
+    let mut start = Vec::with_capacity(exact.len() + 8);
+    start.extend_from_slice(&exact);
+    if let Some(ts) = date_from {
+        start.extend_from_slice(&ts.to_be_bytes());
+    }
+    let end = match date_to {
+        Some(ts) => {
+            let mut b = Vec::with_capacity(exact.len() + 24);
+            b.extend_from_slice(&exact);
+            b.extend_from_slice(&ts.to_be_bytes());
+            b.extend_from_slice(&[0xFF; 16]);
+            prefix_upper_bound(&b).unwrap_or_else(|| {
+                prefix_upper_bound(&exact).unwrap_or_else(|| vec![PREFIX_NS + 1])
+            })
+        }
+        None => prefix_upper_bound(&exact).unwrap_or_else(|| vec![PREFIX_NS + 1]),
+    };
+    (start, end)
+}
+
+#[must_use]
+pub fn fts_pending_key(mem_id: MemoryId) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(17);
+    buf.push(PREFIX_FTS_PENDING);
+    buf.extend_from_slice(&mem_id.to_bytes());
     buf
 }
 
