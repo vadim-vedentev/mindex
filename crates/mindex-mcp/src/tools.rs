@@ -1,7 +1,7 @@
 use chrono::Utc;
 use mindex_core::{
     CaptureMode, CaptureSource, EdgeKind, MemoryDraft, MemoryId, MemoryKind, Namespace, RefTarget,
-    RelationDraft,
+    RelationDraft, SOFT_BODY_BYTES,
 };
 use mindex_query::{
     ContextRequest, DetailLevel, MemoryQuery, QueryEngine, QueryError, RefQuery, StatusFilter,
@@ -473,6 +473,13 @@ async fn handle_remember(
                         warnings.push(format!(
                             "auto-capture suppressed near/exact duplicate in favor of {dup}"
                         ));
+                    } else if o.item.body.len() > SOFT_BODY_BYTES {
+                        warnings.push(format!(
+                            "memory {} body is {} bytes (soft target <= {} bytes); consider splitting or attaching RefTarget pointers",
+                            o.item.id,
+                            o.item.body.len(),
+                            SOFT_BODY_BYTES
+                        ));
                     }
                     json!({
                         "id": o.item.id,
@@ -663,6 +670,13 @@ async fn handle_link(
         return Ok(CallToolResult::structured_error(json!({
             "error": "self_link",
             "message": "from_id and to_id cannot refer to the same memory",
+        }))
+        .into());
+    }
+    if parsed_from.is_some() && !args.references.is_empty() {
+        return Ok(CallToolResult::structured_error(json!({
+            "error": "invalid_link_args",
+            "message": "references can only be supplied when creating an inline anchor memory (omit from_id)",
         }))
         .into());
     }

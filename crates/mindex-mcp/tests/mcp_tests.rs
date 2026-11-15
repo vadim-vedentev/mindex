@@ -970,3 +970,128 @@ async fn mcp_v2_path_containment_cursor_scrub_and_link_validation() -> Result<()
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn memory_remember_soft_body_warning_and_link_rejects_from_with_refs() -> Result<()> {
+    let dir = tempdir()?;
+    let store = Arc::new(MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?);
+    let query = Arc::new(QueryEngine::new(Arc::clone(&store)));
+    let server = MindexServer::new(Arc::clone(&store), Arc::clone(&query));
+
+    let (client_io, server_io) = tokio::io::duplex(65_536);
+    let server_handle = tokio::spawn(async move {
+        let running = serve_server(server, tokio::io::split(server_io)).await?;
+        running.waiting().await?;
+        anyhow::Ok(())
+    });
+
+    let (read_half, mut write_half) = tokio::io::split(client_io);
+    let mut reader = BufReader::new(read_half);
+
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await?;
+    let _ = read_jsonrpc_line(&mut reader).await?;
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await?;
+
+    let long_body = "a".repeat(2500);
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_remember",
+                "arguments": {
+                    "items": [
+                        {
+                            "summary": "Large valid body triggers soft warning",
+                            "body": long_body,
+                            "namespace": "test/mcp",
+                            "kind": "fact"
+                        },
+                        {
+                            "summary": "Compact target memory",
+                            "body": "Short detail",
+                            "namespace": "test/mcp",
+                            "kind": "fact"
+                        }
+                    ],
+                    "capture_mode": "explicit"
+                }
+            }
+        }),
+    )
+    .await?;
+    let rem_resp = read_jsonrpc_line(&mut reader).await?;
+    assert_eq!(rem_resp["result"]["isError"], false);
+    let warnings = rem_resp["result"]["structuredContent"]["warnings"]
+        .as_array()
+        .ok_or_else(|| anyhow!("missing warnings array"))?;
+    assert!(
+        warnings
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|w| w.contains("soft target <= 2048 bytes")),
+        "expected soft body warning, got: {warnings:?}"
+    );
+
+    let stored = rem_resp["result"]["structuredContent"]["stored"]
+        .as_array()
+        .ok_or_else(|| anyhow!("missing stored array"))?;
+    let id_a = stored[0]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing first stored id"))?;
+    let id_b = stored[1]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing second stored id"))?;
+
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_link",
+                "arguments": {
+                    "from_id": id_a,
+                    "to_id": id_b,
+                    "kind": "relates_to",
+                    "references": [
+                        { "type": "file_span", "path": "src/main.rs" }
+                    ]
+                }
+            }
+        }),
+    )
+    .await?;
+    let link_resp = read_jsonrpc_line(&mut reader).await?;
+    assert_eq!(link_resp["result"]["isError"], true);
+    assert_eq!(
+        link_resp["result"]["structuredContent"]["error"],
+        "invalid_link_args"
+    );
+
+    drop(write_half);
+    drop(reader);
+    server_handle.await??;
+    store.close().await?;
+    Ok(())
+}
