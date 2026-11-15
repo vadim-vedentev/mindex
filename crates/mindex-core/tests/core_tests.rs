@@ -1,8 +1,10 @@
 use mindex_core::{
-    CaptureMode, CaptureSource, CompactEdge, CoreError, EdgeKind, EffectiveState, GitObjKind,
-    MAX_BODY_BYTES, MAX_SUMMARY_BYTES, MemoryDraft, MemoryId, MemoryKind, Namespace, RefTarget,
-    RelationDraft, compute_simhash, estimate_tokens, fold_effective_state, hamming_distance,
-    validate_and_build,
+    CaptureMode, CaptureSource, CompactEdge, CoreError, EdgeAssertion, EdgeKind, EffectiveState,
+    EpistemicAccumulator, GitObjKind, MAX_BODY_BYTES, MAX_REFERENCES, MAX_SUMMARY_BYTES, MAX_TAGS,
+    MemoryDraft, MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget, RelationDraft,
+    compute_content_hash, compute_simhash, compute_simhash_parts, estimate_tokens,
+    fold_effective_state, hamming_distance, scan_secrets, scrub_edge, scrub_item,
+    tokenize_code_ident, validate_and_build, validate_edge_record, validate_item_record,
 };
 use std::error::Error;
 use std::str::FromStr;
@@ -235,4 +237,283 @@ fn simhash_near_duplicate_detection() {
 
     assert!(hamming_distance(h1, h2) <= 10);
     assert!(hamming_distance(h1, h3) > hamming_distance(h1, h2));
+}
+
+#[test]
+fn memory_id_is_strictly_monotonic_within_same_millisecond() {
+    let mut prev = MemoryId::new();
+    for _ in 0..256 {
+        let next = MemoryId::new();
+        assert!(next > prev, "expected {next} > {prev}");
+        prev = next;
+    }
+}
+
+#[test]
+fn all_secret_rules_and_tag_ref_scanners_reject_credentials() {
+    let samples = [
+        ("pem_private_key", "-----BEGIN RSA PRIVATE KEY-----\nabc"),
+        ("sk_api_key", "sk-proj-abcdefghijklmnopqrstuvwxyz1234"),
+        ("stripe_key", "sk_live_abcdefghijklmnop123456"),
+        ("github_pat", "ghp_abcdefghijklmnopqrstuvwxyz1234"),
+        ("github_fine_pat", "github_pat_abcdefghijklmnopqrstuvwxyz"),
+        ("gitlab_pat", "glpat-abcdefghijklmnopqrstuvwx"),
+        ("aws_access_key", "AKIAIOSFODNN7EXAMPLE"),
+        ("slack_token", "xoxb-1234567890-abcdefg"),
+        (
+            "bearer_jwt",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk",
+        ),
+    ];
+
+    for (expected_rule, secret) in samples {
+        let res = scan_secrets(secret);
+        assert!(
+            matches!(res, Err(CoreError::SecretDetected { rule }) if rule == expected_rule),
+            "expected {expected_rule}, got {res:?}"
+        );
+    }
+
+    // Tag with embedded AWS key must be rejected before lowercasing hides it.
+    let err_tag = validate_and_build(MemoryDraft {
+        summary: Some("clean summary".into()),
+        body: Some("clean body".into()),
+        namespace: "sec".into(),
+        kind: MemoryKind::Fact,
+        tags: vec!["AKIAIOSFODNN7EXAMPLE".into()],
+        references: vec![],
+        source: CaptureSource::default(),
+        relations: vec![],
+    });
+    assert!(matches!(
+        err_tag,
+        Err(CoreError::SecretDetected {
+            rule: "aws_access_key"
+        })
+    ));
+
+    // Reference URI / FileSpan with secret must be rejected.
+    let err_ref = validate_and_build(MemoryDraft {
+        summary: Some("clean summary".into()),
+        body: Some("clean body".into()),
+        namespace: "sec".into(),
+        kind: MemoryKind::Fact,
+        tags: vec![],
+        references: vec![RefTarget::Uri {
+            scheme: "https".into(),
+            value: "token=glpat-abcdefghijklmnopqrstuvwx@example.com".into(),
+        }],
+        source: CaptureSource::default(),
+        relations: vec![],
+    });
+    assert!(matches!(
+        err_ref,
+        Err(CoreError::SecretDetected { rule: "gitlab_pat" })
+    ));
+}
+
+#[test]
+fn decisive_lifecycle_edges_use_latest_timestamp_and_accumulator_is_commutative() {
+    let p_retract = MemoryId::min_for_timestamp_ms(100);
+    let p_supersede = MemoryId::min_for_timestamp_ms(200);
+    let p_resolve = MemoryId::min_for_timestamp_ms(300);
+
+    let retracted_older = CompactEdge {
+        edge_id: MemoryId::min_for_timestamp_ms(100),
+        peer: p_retract,
+        kind: EdgeKind::Retracts,
+        created_at_ms: 100,
+        outbound: false,
+    };
+    let superseded_newer = CompactEdge {
+        edge_id: MemoryId::min_for_timestamp_ms(200),
+        peer: p_supersede,
+        kind: EdgeKind::Supersedes,
+        created_at_ms: 200,
+        outbound: false,
+    };
+    let resolved_newest = CompactEdge {
+        edge_id: MemoryId::min_for_timestamp_ms(300),
+        peer: p_resolve,
+        kind: EdgeKind::Resolves,
+        created_at_ms: 300,
+        outbound: false,
+    };
+
+    assert_eq!(
+        fold_effective_state(&[retracted_older, superseded_newer], None),
+        EffectiveState::Superseded { by: p_supersede }
+    );
+    assert_eq!(
+        fold_effective_state(&[resolved_newest, retracted_older, superseded_newer], None),
+        EffectiveState::Resolved { by: p_resolve }
+    );
+
+    // Commutative EpistemicAccumulator check (reverse insertion order gives same state).
+    let mut acc_fwd = EpistemicAccumulator::new();
+    acc_fwd.record(&retracted_older);
+    acc_fwd.record(&superseded_newer);
+    acc_fwd.record(&resolved_newest);
+
+    let mut acc_rev = EpistemicAccumulator::new();
+    acc_rev.record(&resolved_newest);
+    acc_rev.record(&superseded_newer);
+    acc_rev.record(&retracted_older);
+
+    assert_eq!(acc_fwd.effective_state(), acc_rev.effective_state());
+
+    // Equal timestamp & edge_id tie-breaker: Retracts > Supersedes > Resolves.
+    let same_id = MemoryId::min_for_timestamp_ms(500);
+    let e_res = CompactEdge {
+        edge_id: same_id,
+        peer: p_resolve,
+        kind: EdgeKind::Resolves,
+        created_at_ms: 500,
+        outbound: false,
+    };
+    let e_ret = CompactEdge {
+        edge_id: same_id,
+        peer: p_retract,
+        kind: EdgeKind::Retracts,
+        created_at_ms: 500,
+        outbound: false,
+    };
+    assert_eq!(
+        fold_effective_state(&[e_res, e_ret], None),
+        EffectiveState::Retracted { by: p_retract }
+    );
+}
+
+#[test]
+fn validation_bounds_tokenizer_hashes_and_scrub_helpers() -> Result<(), Box<dyn Error>> {
+    let empty = validate_and_build(MemoryDraft {
+        summary: Some("   ".into()),
+        body: None,
+        namespace: "ns".into(),
+        kind: MemoryKind::Fact,
+        tags: vec![],
+        references: vec![],
+        source: CaptureSource::default(),
+        relations: vec![],
+    });
+    assert!(matches!(empty, Err(CoreError::EmptyContent)));
+
+    let many_tags: Vec<String> = (0..=MAX_TAGS).map(|i| format!("t{i}")).collect();
+    let tag_err = validate_and_build(MemoryDraft {
+        summary: Some("ok".into()),
+        body: None,
+        namespace: "ns".into(),
+        kind: MemoryKind::Fact,
+        tags: many_tags,
+        references: vec![],
+        source: CaptureSource::default(),
+        relations: vec![],
+    });
+    assert!(matches!(tag_err, Err(CoreError::TooManyTags { .. })));
+
+    let many_refs: Vec<RefTarget> = (0..=MAX_REFERENCES)
+        .map(|i| RefTarget::FileSpan {
+            path: format!("src/f{i}.rs"),
+            line_start: None,
+            line_end: None,
+        })
+        .collect();
+    let ref_err = validate_and_build(MemoryDraft {
+        summary: Some("ok".into()),
+        body: None,
+        namespace: "ns".into(),
+        kind: MemoryKind::Fact,
+        tags: vec![],
+        references: many_refs,
+        source: CaptureSource::default(),
+        relations: vec![],
+    });
+    assert!(matches!(ref_err, Err(CoreError::TooManyReferences { .. })));
+
+    // Record validation catches corrupt namespaces and leaked secrets on persisted items.
+    let (mut item, _) = validate_and_build(MemoryDraft {
+        summary: Some("valid summary".into()),
+        body: Some("valid body".into()),
+        namespace: "repo/test".into(),
+        kind: MemoryKind::Decision,
+        tags: vec!["tag1".into()],
+        references: vec![],
+        source: CaptureSource::default(),
+        relations: vec![],
+    })?;
+    validate_item_record(&item)?;
+
+    item.body = "leaked AKIAIOSFODNN7EXAMPLE in body".into();
+    assert!(matches!(
+        validate_item_record(&item),
+        Err(CoreError::SecretDetected {
+            rule: "aws_access_key"
+        })
+    ));
+    let scrub_hits = scrub_item(&item);
+    assert_eq!(scrub_hits, vec!["aws_access_key"]);
+
+    // Self-referential edges rejected by validate_edge_record; rationale secrets scrubbed.
+    let self_edge = EdgeAssertion {
+        id: MemoryId::new(),
+        from: item.id,
+        to: item.id,
+        kind: EdgeKind::RelatesTo,
+        created_at_ms: 1,
+        session_id: None,
+        rationale: None,
+    };
+    assert!(matches!(
+        validate_edge_record(&self_edge),
+        Err(CoreError::SelfRelation(_))
+    ));
+
+    let secret_edge = EdgeAssertion {
+        id: MemoryId::new(),
+        from: item.id,
+        to: MemoryId::new(),
+        kind: EdgeKind::RelatesTo,
+        created_at_ms: 1,
+        session_id: None,
+        rationale: Some("token xoxb-1234567890-abcdef".into()),
+    };
+    assert_eq!(scrub_edge(&secret_edge), vec!["slack_token"]);
+
+    // Length-prefixed content_hash separates summary/body boundaries cleanly.
+    let ns = Namespace::parse("repo")?;
+    let h_a = compute_content_hash(&ns, MemoryKind::Fact, "a|b", "c");
+    let h_b = compute_content_hash(&ns, MemoryKind::Fact, "a", "b|c");
+    assert_ne!(h_a, h_b);
+
+    // compute_simhash_parts matches combined string simhash without allocation.
+    assert_eq!(
+        compute_simhash_parts(&["hello world", "fooBar"]),
+        compute_simhash("hello world fooBar")
+    );
+
+    // Code identifier tokenizer splits snake_case and camelCase compounds.
+    let toks = tokenize_code_ident("HotDeltaBuffer_seek2Key");
+    assert!(toks.contains(&"hotdeltabuffer_seek2key".to_owned()));
+    assert!(toks.contains(&"hot".to_owned()));
+    assert!(toks.contains(&"delta".to_owned()));
+    assert!(toks.contains(&"buffer".to_owned()));
+    assert!(toks.contains(&"seek2".to_owned()));
+    assert!(toks.contains(&"key".to_owned()));
+
+    // Untainted MemoryItem construct check.
+    let _clean = MemoryItem {
+        id: MemoryId::new(),
+        created_at_ms: 0,
+        namespace: ns,
+        kind: MemoryKind::Observation,
+        summary: "ok".into(),
+        body: String::new(),
+        tags: vec![],
+        references: vec![],
+        source: CaptureSource::default(),
+        content_hash: 0,
+        simhash: 0,
+    };
+
+    Ok(())
 }

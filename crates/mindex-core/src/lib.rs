@@ -5,12 +5,17 @@ pub mod error;
 pub mod guardrails;
 pub mod types;
 
-pub use epistemic::{CompactEdge, EdgeAssertion, EdgeKind, EffectiveState, fold_effective_state};
+pub use epistemic::{
+    CompactEdge, EdgeAssertion, EdgeKind, EffectiveState, EpistemicAccumulator,
+    fold_effective_state,
+};
 pub use error::CoreError;
 pub use guardrails::{
-    MAX_BODY_BYTES, MAX_REFERENCES, MAX_SUMMARY_BYTES, MAX_TAG_BYTES, MAX_TAGS, MemoryDraft,
-    RelationDraft, SOFT_BODY_BYTES, build_edge_assertion, compute_content_hash, compute_simhash,
-    estimate_tokens, hamming_distance, scan_secrets, validate_and_build,
+    BOOST_BODY, BOOST_REFS, BOOST_SUMMARY, BOOST_TAGS, MAX_BODY_BYTES, MAX_REFERENCES,
+    MAX_SUMMARY_BYTES, MAX_TAG_BYTES, MAX_TAGS, MemoryDraft, RelationDraft, SOFT_BODY_BYTES,
+    build_edge_assertion, compute_content_hash, compute_simhash, compute_simhash_parts,
+    estimate_tokens, hamming_distance, scan_secrets, scrub_edge, scrub_item, tokenize_code_ident,
+    validate_and_build, validate_edge_record, validate_item_record,
 };
 pub use types::{
     CaptureMode, CaptureSource, GitObjKind, MemoryCard, MemoryId, MemoryItem, MemoryKind,

@@ -5,7 +5,7 @@ use crate::types::{
 };
 use regex::Regex;
 use std::sync::LazyLock;
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 pub const MAX_SUMMARY_BYTES: usize = 280;
 pub const SOFT_BODY_BYTES: usize = 2048;
@@ -13,6 +13,12 @@ pub const MAX_BODY_BYTES: usize = 8192;
 pub const MAX_TAGS: usize = 16;
 pub const MAX_TAG_BYTES: usize = 48;
 pub const MAX_REFERENCES: usize = 32;
+
+/// Canonical lexical field boosts shared between `HotDeltaBuffer` and Tantivy FTS.
+pub const BOOST_SUMMARY: f32 = 2.5;
+pub const BOOST_TAGS: f32 = 2.0;
+pub const BOOST_REFS: f32 = 1.5;
+pub const BOOST_BODY: f32 = 1.0;
 
 /// Input draft used to construct and validate a readonly `MemoryItem` plus optional initial edges.
 #[derive(Debug, Clone)]
@@ -42,11 +48,13 @@ static SECRET_RULES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
             "sk_api_key",
             r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b",
         ),
+        ("stripe_key", r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b"),
         (
             "github_pat",
             r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
         ),
         ("github_fine_pat", r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+        ("gitlab_pat", r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
         ("aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
         ("slack_token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
         (
@@ -68,6 +76,43 @@ pub fn scan_secrets(text: &str) -> Result<(), CoreError> {
         }
     }
     Ok(())
+}
+
+fn collect_secret_matches(text: &str, out: &mut Vec<&'static str>) {
+    for (rule, re) in SECRET_RULES.iter() {
+        if re.is_match(text) && !out.contains(rule) {
+            out.push(*rule);
+        }
+    }
+}
+
+/// Scans an existing `MemoryItem` across summary, body, tags, and reference text fields,
+/// returning all matched secret rule names.
+#[must_use]
+pub fn scrub_item(item: &MemoryItem) -> Vec<&'static str> {
+    let mut matched = Vec::new();
+    collect_secret_matches(&item.summary, &mut matched);
+    collect_secret_matches(&item.body, &mut matched);
+    for tag in &item.tags {
+        collect_secret_matches(tag, &mut matched);
+    }
+    for r in &item.references {
+        let _ = r.visit_text_fields(|s| -> Result<(), std::convert::Infallible> {
+            collect_secret_matches(s, &mut matched);
+            Ok(())
+        });
+    }
+    matched
+}
+
+/// Scans an existing `EdgeAssertion` rationale for leaked secrets.
+#[must_use]
+pub fn scrub_edge(edge: &EdgeAssertion) -> Vec<&'static str> {
+    let mut matched = Vec::new();
+    if let Some(ref rat) = edge.rationale {
+        collect_secret_matches(rat, &mut matched);
+    }
+    matched
 }
 
 /// Estimates token count conservatively using `ceil(bytes / 3.8)`.
@@ -119,6 +164,7 @@ pub fn validate_and_build(
     }
     let mut tags = Vec::with_capacity(draft.tags.len());
     for raw_tag in draft.tags {
+        scan_secrets(&raw_tag)?;
         let norm = raw_tag.trim().to_ascii_lowercase();
         if norm.is_empty() || norm.len() > MAX_TAG_BYTES || norm.contains('\0') {
             return Err(CoreError::InvalidTag {
@@ -140,6 +186,7 @@ pub fn validate_and_build(
     }
     let mut references = Vec::with_capacity(draft.references.len() + 1);
     for r in draft.references {
+        r.visit_text_fields(scan_secrets)?;
         let norm = r.normalize()?;
         if !references.contains(&norm) {
             references.push(norm);
@@ -171,7 +218,7 @@ pub fn validate_and_build(
     }
 
     let content_hash = compute_content_hash(&namespace, draft.kind, &summary, &body);
-    let simhash = compute_simhash(&format!("{summary} {body}"));
+    let simhash = compute_simhash_parts(&[&summary, &body]);
 
     let mut edges = Vec::with_capacity(draft.relations.len());
     for rel in draft.relations {
@@ -187,7 +234,7 @@ pub fn validate_and_build(
             from: id,
             to: rel.target_id,
             kind: rel.kind,
-            created_at_ms,
+            created_at_ms: edge_id.timestamp_ms(),
             session_id: draft.source.session_id.clone(),
             rationale: rel.rationale,
         });
@@ -214,6 +261,72 @@ pub fn validate_and_build(
     Ok((item, edges))
 }
 
+/// Validates an already-materialized `MemoryItem` record (e.g., during JSONL import).
+pub fn validate_item_record(item: &MemoryItem) -> Result<(), CoreError> {
+    let parsed_ns = Namespace::parse(item.namespace.as_str())?;
+    if parsed_ns.as_str() != item.namespace.as_str() {
+        return Err(CoreError::InvalidNamespace(
+            item.namespace.as_str().to_owned(),
+        ));
+    }
+    if item.summary.trim().is_empty() && item.body.trim().is_empty() {
+        return Err(CoreError::EmptyContent);
+    }
+    if item.summary.len() > MAX_SUMMARY_BYTES {
+        return Err(CoreError::SummaryTooLong {
+            len: item.summary.len(),
+            max: MAX_SUMMARY_BYTES,
+        });
+    }
+    if item.body.len() > MAX_BODY_BYTES {
+        return Err(CoreError::BodyTooLong {
+            len: item.body.len(),
+            max: MAX_BODY_BYTES,
+        });
+    }
+    if item.tags.len() > MAX_TAGS {
+        return Err(CoreError::TooManyTags {
+            count: item.tags.len(),
+            max: MAX_TAGS,
+        });
+    }
+    for tag in &item.tags {
+        scan_secrets(tag)?;
+        let norm = tag.trim().to_ascii_lowercase();
+        if norm.is_empty() || norm.len() > MAX_TAG_BYTES || norm.contains('\0') {
+            return Err(CoreError::InvalidTag {
+                len: norm.len(),
+                tag: tag.clone(),
+                max: MAX_TAG_BYTES,
+            });
+        }
+    }
+    if item.references.len() > MAX_REFERENCES {
+        return Err(CoreError::TooManyReferences {
+            count: item.references.len(),
+            max: MAX_REFERENCES,
+        });
+    }
+    for r in &item.references {
+        r.visit_text_fields(scan_secrets)?;
+        let _ = r.clone().normalize()?;
+    }
+    scan_secrets(&item.summary)?;
+    scan_secrets(&item.body)?;
+    Ok(())
+}
+
+/// Validates an already-materialized `EdgeAssertion` record (e.g., during JSONL import).
+pub fn validate_edge_record(edge: &EdgeAssertion) -> Result<(), CoreError> {
+    if edge.from == edge.to {
+        return Err(CoreError::SelfRelation(edge.from));
+    }
+    if let Some(ref rat) = edge.rationale {
+        scan_secrets(rat)?;
+    }
+    Ok(())
+}
+
 /// Computes an exact normalized content hash for `capture_mode = auto` duplicate suppression.
 #[must_use]
 pub fn compute_content_hash(
@@ -222,39 +335,92 @@ pub fn compute_content_hash(
     summary: &str,
     body: &str,
 ) -> u64 {
-    let norm_sum = collapse_ws_lower(summary);
-    let norm_body = collapse_ws_lower(body);
-    let payload = format!(
-        "{}|{}|{}|{}",
-        namespace.as_str(),
-        kind.as_str(),
-        norm_sum,
-        norm_body
-    );
-    xxh3_64(payload.as_bytes())
+    let mut hasher = Xxh3::new();
+    let ns_bytes = namespace.as_str().as_bytes();
+    hasher.update(&(ns_bytes.len() as u64).to_le_bytes());
+    hasher.update(ns_bytes);
+    hasher.update(&[kind.to_byte()]);
+    update_collapsed_ws_lower(&mut hasher, summary);
+    update_collapsed_ws_lower(&mut hasher, body);
+    hasher.digest()
+}
+
+fn update_collapsed_ws_lower(hasher: &mut Xxh3, input: &str) {
+    let mut collapsed_len = 0_usize;
+    for (words, word) in input.split_whitespace().enumerate() {
+        if words > 0 {
+            collapsed_len += 1;
+        }
+        collapsed_len += word.len();
+    }
+    hasher.update(&(collapsed_len as u64).to_le_bytes());
+
+    let mut buf = [0_u8; 256];
+    for (idx, word) in input.split_whitespace().enumerate() {
+        if idx > 0 {
+            hasher.update(b" ");
+        }
+        for chunk in word.as_bytes().chunks(buf.len()) {
+            let dst = &mut buf[..chunk.len()];
+            dst.copy_from_slice(chunk);
+            dst.make_ascii_lowercase();
+            hasher.update(dst);
+        }
+    }
 }
 
 /// Computes a 64-bit token SimHash for fast near-duplicate detection within a namespace.
 #[must_use]
 pub fn compute_simhash(text: &str) -> u64 {
+    compute_simhash_parts(&[text])
+}
+
+/// Computes a 64-bit token SimHash across multiple slices without intermediate concatenation.
+#[must_use]
+pub fn compute_simhash_parts(parts: &[&str]) -> u64 {
     let mut acc = [0_i32; 64];
     let mut token_count = 0_usize;
-    for tok in text
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|t| t.len() >= 2)
-    {
-        token_count += 1;
-        let h = xxh3_64(tok.to_ascii_lowercase().as_bytes());
-        for (bit, slot) in acc.iter_mut().enumerate() {
-            if (h >> bit) & 1 == 1 {
-                *slot += 1;
+    let mut stack_buf = [0_u8; 128];
+    let mut heap_buf = Vec::new();
+
+    for part in parts {
+        for tok in part
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|t| t.len() >= 2)
+        {
+            token_count += 1;
+            let bytes = tok.as_bytes();
+            let lowered: &[u8] = if bytes.len() <= stack_buf.len() {
+                let dst = &mut stack_buf[..bytes.len()];
+                dst.copy_from_slice(bytes);
+                dst.make_ascii_lowercase();
+                dst
             } else {
-                *slot -= 1;
+                heap_buf.clear();
+                heap_buf.extend_from_slice(bytes);
+                heap_buf.make_ascii_lowercase();
+                &heap_buf
+            };
+            let h = xxh3_64(lowered);
+            for (bit, slot) in acc.iter_mut().enumerate() {
+                if (h >> bit) & 1 == 1 {
+                    *slot += 1;
+                } else {
+                    *slot -= 1;
+                }
             }
         }
     }
+
     if token_count == 0 {
-        return xxh3_64(text.as_bytes());
+        let mut h = Xxh3::new();
+        for (idx, part) in parts.iter().enumerate() {
+            if idx > 0 {
+                h.update(b" ");
+            }
+            h.update(part.as_bytes());
+        }
+        return h.digest();
     }
     let mut fingerprint = 0_u64;
     for (bit, slot) in acc.iter().enumerate() {
@@ -263,6 +429,57 @@ pub fn compute_simhash(text: &str) -> u64 {
         }
     }
     fingerprint
+}
+
+/// Tokenizes text identically across `mindex-store` (`HotDeltaBuffer` + Tantivy `code_ident`) and queries.
+#[must_use]
+pub fn tokenize_code_ident(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            current.push(ch);
+        } else if !current.is_empty() {
+            push_ident_tokens(&current, &mut out);
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        push_ident_tokens(&current, &mut out);
+    }
+    out
+}
+
+fn push_ident_tokens(ident: &str, out: &mut Vec<String>) {
+    let full = ident.to_ascii_lowercase();
+    if !full.is_empty() && full.len() <= 80 {
+        out.push(full.clone());
+    }
+
+    let mut sub_tokens = Vec::new();
+    for part in ident.split('_').filter(|p| !p.is_empty()) {
+        let mut buf = String::new();
+        let mut prev_lower = false;
+        for ch in part.chars() {
+            if ch.is_uppercase() && prev_lower && !buf.is_empty() {
+                sub_tokens.push(buf.to_ascii_lowercase());
+                buf.clear();
+            }
+            buf.push(ch);
+            prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+        }
+        if !buf.is_empty() {
+            sub_tokens.push(buf.to_ascii_lowercase());
+        }
+    }
+    if sub_tokens.len() > 1 {
+        for sub in sub_tokens {
+            if sub.len() <= 80 && sub != full {
+                out.push(sub);
+            }
+        }
+    }
 }
 
 #[must_use]
@@ -321,12 +538,4 @@ fn clip_utf8_with_ellipsis(text: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}...", text[..end].trim_end())
-}
-
-fn collapse_ws_lower(input: &str) -> String {
-    input
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
 }

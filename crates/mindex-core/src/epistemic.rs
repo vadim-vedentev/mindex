@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// Directed typed relationship asserted immutably between two memory items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeKind {
     // Lifecycle / Revision
@@ -189,41 +190,78 @@ impl EffectiveState {
     }
 }
 
-/// Deterministically folds incoming edges targeting a single memory item (`edge.to == target`)
-/// into its `EffectiveState` at `as_of_ms` (`None` = present).
-#[must_use]
-pub fn fold_effective_state(
-    incoming_edges: &[CompactEdge],
-    as_of_ms: Option<u64>,
-) -> EffectiveState {
-    let mut sorted: Vec<&CompactEdge> = incoming_edges
-        .iter()
-        .filter(|e| !e.outbound && as_of_ms.is_none_or(|cutoff| e.created_at_ms <= cutoff))
-        .collect();
-    sorted.sort_by_key(|e| (e.created_at_ms, e.edge_id));
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DecisiveKind {
+    Resolves = 1,
+    Supersedes = 2,
+    Retracts = 3,
+}
 
-    let mut latest_retract: Option<(u64, MemoryId)> = None;
-    let mut latest_supersede: Option<(u64, MemoryId)> = None;
-    let mut latest_resolve: Option<(u64, MemoryId)> = None;
+/// Incremental, commutative O(1) accumulator for a memory item's `EffectiveState`.
+///
+/// Decisive lifecycle edges (`Retracts`, `Supersedes`, `Resolves`) compete by
+/// `(created_at_ms, edge_id, kind_precedence)` so the latest assertion wins regardless of
+/// insertion order, using `Retracts > Supersedes > Resolves` only as a tie-breaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EpistemicAccumulator {
+    latest_decisive: Option<(u64, MemoryId, DecisiveKind, MemoryId)>,
+    corroborations: u32,
+    contradictions: u32,
+    latest_corroborates: Option<(u64, MemoryId)>,
+    latest_contradicts: Option<(u64, MemoryId)>,
+}
 
-    let mut corroborations: u32 = 0;
-    let mut contradictions: u32 = 0;
-    let mut latest_corroborates: Option<(u64, MemoryId)> = None;
-    let mut latest_contradicts: Option<(u64, MemoryId)> = None;
+impl EpistemicAccumulator {
+    /// Creates an empty accumulator whose default `effective_state()` is `EffectiveState::Active`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            latest_decisive: None,
+            corroborations: 0,
+            contradictions: 0,
+            latest_corroborates: None,
+            latest_contradicts: None,
+        }
+    }
 
-    for edge in sorted {
-        let stamp = (edge.created_at_ms, edge.edge_id);
-        match edge.kind {
-            EdgeKind::Retracts => latest_retract = Some((stamp.0, edge.peer)),
-            EdgeKind::Supersedes => latest_supersede = Some((stamp.0, edge.peer)),
-            EdgeKind::Resolves => latest_resolve = Some((stamp.0, edge.peer)),
+    /// Incorporates an incoming `CompactEdge` (outbound edges are ignored).
+    pub fn record(&mut self, edge: &CompactEdge) {
+        if !edge.outbound {
+            self.record_incoming(edge.edge_id, edge.peer, edge.kind, edge.created_at_ms);
+        }
+    }
+
+    /// Incorporates an incoming edge targeting this memory item (`edge.to == target`).
+    pub fn record_incoming(
+        &mut self,
+        edge_id: MemoryId,
+        peer: MemoryId,
+        kind: EdgeKind,
+        created_at_ms: u64,
+    ) {
+        match kind {
+            EdgeKind::Retracts => {
+                self.update_decisive(created_at_ms, edge_id, DecisiveKind::Retracts, peer);
+            }
+            EdgeKind::Supersedes => {
+                self.update_decisive(created_at_ms, edge_id, DecisiveKind::Supersedes, peer);
+            }
+            EdgeKind::Resolves => {
+                self.update_decisive(created_at_ms, edge_id, DecisiveKind::Resolves, peer);
+            }
             EdgeKind::Corroborates => {
-                corroborations = corroborations.saturating_add(1);
-                latest_corroborates = Some(stamp);
+                self.corroborations = self.corroborations.saturating_add(1);
+                let stamp = (created_at_ms, edge_id);
+                if self.latest_corroborates.is_none_or(|cur| stamp > cur) {
+                    self.latest_corroborates = Some(stamp);
+                }
             }
             EdgeKind::Contradicts => {
-                contradictions = contradictions.saturating_add(1);
-                latest_contradicts = Some(stamp);
+                self.contradictions = self.contradictions.saturating_add(1);
+                let stamp = (created_at_ms, edge_id);
+                if self.latest_contradicts.is_none_or(|cur| stamp > cur) {
+                    self.latest_contradicts = Some(stamp);
+                }
             }
             EdgeKind::Refines
             | EdgeKind::Merges
@@ -236,29 +274,74 @@ pub fn fold_effective_state(
         }
     }
 
-    if let Some((_, by)) = latest_retract {
-        return EffectiveState::Retracted { by };
-    }
-    if let Some((_, by)) = latest_supersede {
-        return EffectiveState::Superseded { by };
-    }
-    if let Some((_, by)) = latest_resolve {
-        return EffectiveState::Resolved { by };
+    fn update_decisive(
+        &mut self,
+        created_at_ms: u64,
+        edge_id: MemoryId,
+        kind: DecisiveKind,
+        peer: MemoryId,
+    ) {
+        let replace = match self.latest_decisive {
+            None => true,
+            Some((cur_ms, cur_id, cur_kind, _)) => {
+                (created_at_ms, edge_id, kind) > (cur_ms, cur_id, cur_kind)
+            }
+        };
+        if replace {
+            self.latest_decisive = Some((created_at_ms, edge_id, kind, peer));
+        }
     }
 
-    match (latest_contradicts, latest_corroborates) {
-        (Some(contra), Some(corrob)) if contra > corrob => EffectiveState::Contested {
-            corroborations,
-            contradictions,
-        },
-        (Some(_), None) => EffectiveState::Contested {
-            corroborations,
-            contradictions,
-        },
-        _ if corroborations > 0 => EffectiveState::Verified {
-            corroborations,
-            contradictions,
-        },
-        _ => EffectiveState::Active,
+    /// Resolves the folded `EffectiveState`.
+    #[must_use]
+    pub fn effective_state(&self) -> EffectiveState {
+        if let Some((_, _, kind, by)) = self.latest_decisive {
+            return match kind {
+                DecisiveKind::Retracts => EffectiveState::Retracted { by },
+                DecisiveKind::Supersedes => EffectiveState::Superseded { by },
+                DecisiveKind::Resolves => EffectiveState::Resolved { by },
+            };
+        }
+
+        match (self.latest_contradicts, self.latest_corroborates) {
+            (Some((ca_ms, ca_id)), Some((co_ms, co_id))) => {
+                if ca_ms > co_ms || (ca_ms == co_ms && ca_id > co_id) {
+                    EffectiveState::Contested {
+                        corroborations: self.corroborations,
+                        contradictions: self.contradictions,
+                    }
+                } else {
+                    EffectiveState::Verified {
+                        corroborations: self.corroborations,
+                        contradictions: self.contradictions,
+                    }
+                }
+            }
+            (Some(_), None) => EffectiveState::Contested {
+                corroborations: self.corroborations,
+                contradictions: self.contradictions,
+            },
+            _ if self.corroborations > 0 => EffectiveState::Verified {
+                corroborations: self.corroborations,
+                contradictions: self.contradictions,
+            },
+            _ => EffectiveState::Active,
+        }
     }
+}
+
+/// Deterministically folds incoming edges targeting a single memory item (`edge.to == target`)
+/// into its `EffectiveState` at `as_of_ms` (`None` = present).
+#[must_use]
+pub fn fold_effective_state(
+    incoming_edges: &[CompactEdge],
+    as_of_ms: Option<u64>,
+) -> EffectiveState {
+    let mut acc = EpistemicAccumulator::new();
+    for edge in incoming_edges {
+        if !edge.outbound && as_of_ms.is_none_or(|cutoff| edge.created_at_ms <= cutoff) {
+            acc.record(edge);
+        }
+    }
+    acc.effective_state()
 }

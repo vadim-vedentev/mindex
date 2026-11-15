@@ -1,19 +1,30 @@
-use crate::epistemic::EffectiveState;
+use crate::epistemic::{EdgeAssertion, EffectiveState};
 use crate::error::CoreError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Mutex;
 use ulid::Ulid;
+
+static ULID_GEN: Mutex<ulid::Generator> = Mutex::new(ulid::Generator::new());
 
 /// Monotonic time-ordered unique identifier backed by a 128-bit ULID.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemoryId(pub Ulid);
 
 impl MemoryId {
-    /// Generates a new ULID with current UTC millisecond timestamp and CSPRNG entropy.
+    /// Generates a new monotonic ULID with current UTC millisecond timestamp and CSPRNG entropy.
     #[must_use]
     pub fn new() -> Self {
-        Self(Ulid::new())
+        let mut guard = match ULID_GEN.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Ok(u) = guard.generate() {
+            Self(u)
+        } else {
+            Self(Ulid::new())
+        }
     }
 
     /// Extracts the 48-bit UTC millisecond timestamp encoded in this ULID.
@@ -99,6 +110,24 @@ impl<'de> Deserialize<'de> for MemoryId {
     }
 }
 
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for MemoryId {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "MemoryId".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "description": "26-character ULID memory identifier"
+        })
+    }
+}
+
 /// Validated hierarchical domain namespace (`"repo/mindex/storage"`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Namespace(String);
@@ -160,6 +189,7 @@ impl fmt::Display for Namespace {
 
 /// Semantic category of an atomic memory item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryKind {
     Fact,
@@ -216,6 +246,7 @@ impl MemoryKind {
 
 /// Git object subtype for structured VCS references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GitObjKind {
     Commit,
@@ -242,6 +273,7 @@ impl GitObjKind {
 
 /// Canonical external or internal reference attached to a memory item.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RefTarget {
     Memory {
@@ -419,6 +451,39 @@ impl RefTarget {
             Self::Session { .. } => 0.35,
         }
     }
+
+    /// Visits all user-supplied text fields inside this reference for validation or secret scanning.
+    pub fn visit_text_fields<E>(&self, mut f: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+        match self {
+            Self::Memory { .. } => Ok(()),
+            Self::GitObject {
+                repo, oid, path, ..
+            } => {
+                if let Some(r) = repo {
+                    f(r)?;
+                }
+                f(oid)?;
+                if let Some(p) = path {
+                    f(p)?;
+                }
+                Ok(())
+            }
+            Self::Session {
+                agent, session_id, ..
+            } => {
+                if let Some(a) = agent {
+                    f(a)?;
+                }
+                f(session_id)?;
+                Ok(())
+            }
+            Self::FileSpan { path, .. } => f(path),
+            Self::Uri { scheme, value } => {
+                f(scheme)?;
+                f(value)
+            }
+        }
+    }
 }
 
 /// Normalizes redundant `./`, `\`, and repeated `/` components without filesystem I/O.
@@ -448,6 +513,7 @@ pub fn normalize_posix_path(raw: &str) -> String {
 
 /// How the memory was captured during an agent run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureMode {
     #[default]
@@ -497,4 +563,6 @@ pub struct MemoryCard {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<RefTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<EdgeAssertion>,
 }
