@@ -261,8 +261,9 @@ pub fn validate_and_build(
     Ok((item, edges))
 }
 
-/// Validates an already-materialized `MemoryItem` record (e.g., during JSONL import).
-pub fn validate_item_record(item: &MemoryItem) -> Result<(), CoreError> {
+/// Validates the canonical structural invariants and bounds of an already-materialized `MemoryItem`
+/// without scanning for secrets (used by both [`validate_item_record`] and store scrubbing).
+pub fn validate_item_structure(item: &MemoryItem) -> Result<(), CoreError> {
     let parsed_ns = Namespace::parse(item.namespace.as_str())?;
     if parsed_ns.as_str() != item.namespace.as_str() {
         return Err(CoreError::InvalidNamespace(
@@ -291,7 +292,6 @@ pub fn validate_item_record(item: &MemoryItem) -> Result<(), CoreError> {
         });
     }
     for tag in &item.tags {
-        scan_secrets(tag)?;
         let norm = tag.trim().to_ascii_lowercase();
         if norm.is_empty() || norm.len() > MAX_TAG_BYTES || norm.contains('\0') {
             return Err(CoreError::InvalidTag {
@@ -308,8 +308,19 @@ pub fn validate_item_record(item: &MemoryItem) -> Result<(), CoreError> {
         });
     }
     for r in &item.references {
-        r.visit_text_fields(scan_secrets)?;
         let _ = r.clone().normalize()?;
+    }
+    Ok(())
+}
+
+/// Validates an already-materialized `MemoryItem` record (e.g., during JSONL import).
+pub fn validate_item_record(item: &MemoryItem) -> Result<(), CoreError> {
+    validate_item_structure(item)?;
+    for tag in &item.tags {
+        scan_secrets(tag)?;
+    }
+    for r in &item.references {
+        r.visit_text_fields(scan_secrets)?;
     }
     scan_secrets(&item.summary)?;
     scan_secrets(&item.body)?;

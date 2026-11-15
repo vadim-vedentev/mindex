@@ -15,7 +15,7 @@ pub use guardrails::{
     MAX_SUMMARY_BYTES, MAX_TAG_BYTES, MAX_TAGS, MemoryDraft, RelationDraft, SOFT_BODY_BYTES,
     build_edge_assertion, compute_content_hash, compute_simhash, compute_simhash_parts,
     estimate_tokens, hamming_distance, scan_secrets, scrub_edge, scrub_item, tokenize_code_ident,
-    validate_and_build, validate_edge_record, validate_item_record,
+    validate_and_build, validate_edge_record, validate_item_record, validate_item_structure,
 };
 pub use types::{
     CaptureMode, CaptureSource, GitObjKind, MemoryCard, MemoryId, MemoryItem, MemoryKind,
