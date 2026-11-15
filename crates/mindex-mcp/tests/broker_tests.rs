@@ -337,3 +337,353 @@ async fn leader_handoff_preserves_running_follower_session() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_inspect_export_readonly_dir_and_unix_socket_mode() -> Result<()> {
+    let dir = tempdir()?;
+    let missing_dir = dir.path().join("never_created");
+
+    // 1. `mindex inspect` on a nonexistent data_dir must succeed read-only without creating files.
+    let inspect_missing = Command::new(mindex_bin())
+        .arg("--data-dir")
+        .arg(&missing_dir)
+        .args(["inspect", "--json"])
+        .output()
+        .await?;
+    assert!(inspect_missing.status.success());
+    assert!(
+        !missing_dir.exists(),
+        "inspect must not create nonexistent data_dir"
+    );
+    let missing_json: Value = serde_json::from_slice(&inspect_missing.stdout)?;
+    assert_eq!(missing_json["exists"], false);
+    assert_eq!(missing_json["stats"]["total_memories"], 0);
+
+    // 2. Start active stdio Leader and verify CLI inspect + external export forward over UDS.
+    let data_dir = dir.path().join("live");
+    let (mut child, mut stdin, mut reader) = spawn_stdio_child(&data_dir)?;
+    send_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": { "name": "cli-test", "version": "1.0" }
+            }
+        }),
+    )
+    .await?;
+    let _ = read_line(&mut reader).await?;
+    send_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sock_meta = std::fs::metadata(data_dir.join("mindex.sock"))?;
+        assert_eq!(sock_meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    send_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_remember",
+                "arguments": {
+                    "items": {
+                        "namespace": "cli/uds",
+                        "kind": "fact",
+                        "summary": "Visible via CLI inspect over active UDS broker"
+                    }
+                }
+            }
+        }),
+    )
+    .await?;
+    let rem = read_line(&mut reader).await?;
+    assert_eq!(rem["result"]["isError"], false);
+
+    let inspect_live = Command::new(mindex_bin())
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["inspect", "--prefix", "cli/uds", "--json"])
+        .output()
+        .await?;
+    assert!(inspect_live.status.success());
+    let live_json: Value = serde_json::from_slice(&inspect_live.stdout)?;
+    assert_eq!(live_json["exists"], true);
+    assert_eq!(live_json["stats"]["total_memories"], 1);
+    assert_eq!(live_json["recent"].as_array().map(Vec::len), Some(1));
+
+    // Local CLI export to a path outside data_dir is allowed over UDS.
+    let export_out = dir.path().join("external_export.jsonl");
+    let export_cmd = Command::new(mindex_bin())
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("export")
+        .arg(&export_out)
+        .output()
+        .await?;
+    assert!(
+        export_cmd.status.success(),
+        "export stderr: {}",
+        String::from_utf8_lossy(&export_cmd.stderr)
+    );
+    let export_json: Value = serde_json::from_slice(&export_cmd.stdout)?;
+    assert_eq!(export_json["records_exported"], 1);
+    assert!(export_out.is_file());
+
+    drop(stdin);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .map_err(|_| anyhow!("leader child did not exit cleanly"))??;
+    assert!(status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fragmented_large_frames_failover_idempotency_and_sigkill_recovery() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let dir = tempdir()?;
+    let data_dir = dir.path().join("failover");
+    std::fs::create_dir_all(&data_dir)?;
+    let lock_path = data_dir.join("mindex.lock");
+    let sock_path = data_dir.join("mindex.sock");
+
+    // Step A: deterministic mid-flight disconnect test using a stalling mock leader socket.
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.try_lock()?;
+    let listener = tokio::net::UnixListener::bind(&sock_path)?;
+
+    let (mut follower, mut stdin_f, mut reader_f) = spawn_stdio_child(&data_dir)?;
+    let (mut mock_conn, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+            .await
+            .map_err(|_| anyhow!("follower never connected to mock UDS"))??;
+
+    // Initialize Follower through mock UDS so `init_params` + `saw_initialized` are recorded.
+    send_line(
+        &mut stdin_f,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": { "name": "stall-test", "version": "1.0" }
+            }
+        }),
+    )
+    .await?;
+
+    let mut mock_reader = BufReader::new(&mut mock_conn);
+    let mut first_line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut mock_reader, &mut first_line).await?;
+    let init_req: Value = serde_json::from_str(first_line.trim())?;
+    assert_eq!(init_req["method"], "initialize");
+    let init_ok = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "protocolVersion": "2026-07-28",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "mindex", "version": "0.1.0" }
+        }
+    }))?;
+    mock_reader
+        .get_mut()
+        .write_all(format!("{init_ok}\n").as_bytes())
+        .await?;
+    let _ = read_line(&mut reader_f).await?;
+
+    send_line(
+        &mut stdin_f,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await?;
+
+    // Send BOTH a non-idempotent mutation (id 50) and an idempotent read (id 51) before killing mock leader.
+    send_line(
+        &mut stdin_f,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_remember",
+                "arguments": {
+                    "items": {
+                        "namespace": "failover/test",
+                        "kind": "fact",
+                        "summary": "Ambiguous in-flight mutation must not be duplicated on failover"
+                    }
+                }
+            }
+        }),
+    )
+    .await?;
+    send_line(
+        &mut stdin_f,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_namespaces",
+                "arguments": {}
+            }
+        }),
+    )
+    .await?;
+
+    // Wait until mock socket receives notification + id 50 + id 51 (4 lines total from initialize onward).
+    let mut buf = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut chunk = [0_u8; 1024];
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err(anyhow!(
+                "timed out reading in-flight requests from mock UDS"
+            ));
+        }
+        let n = tokio::time::timeout(rem, mock_reader.get_mut().read(&mut chunk))
+            .await
+            .map_err(|_| anyhow!("read timeout waiting for in-flight requests"))??;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        let lines = buf.iter().filter(|b| **b == b'\n').count();
+        if lines >= 3 {
+            break;
+        }
+    }
+
+    // Drop mock leader abruptly without answering id 50 or id 51!
+    drop(mock_conn);
+    drop(listener);
+    let _ = std::fs::remove_file(&sock_path);
+    drop(lock_file);
+
+    // Collect responses for both 50 and 51.
+    let mut r50: Option<Value> = None;
+    let mut r51: Option<Value> = None;
+    for _ in 0..2 {
+        let msg = read_line(&mut reader_f).await?;
+        if msg["id"] == 50 {
+            r50 = Some(msg);
+        } else if msg["id"] == 51 {
+            r51 = Some(msg);
+        }
+    }
+    let msg50 = r50.ok_or_else(|| anyhow!("missing response for id 50"))?;
+    assert_eq!(msg50["error"]["code"], -32000);
+    let msg51 = r51.ok_or_else(|| anyhow!("missing response for id 51"))?;
+    assert_eq!(msg51["result"]["isError"], false);
+    // Confirm id 50 was NOT replayed onto promoted leader: store must still have 0 memories!
+    assert_eq!(msg51["result"]["structuredContent"]["count"], 0);
+
+    // Step B: fragmented large (>90 KB) JSON-RPC batch frame delivered in small 128-byte slices.
+    let big_items: Vec<Value> = (0..16)
+        .map(|i| {
+            json!({
+                "namespace": "failover/large",
+                "kind": "fact",
+                "summary": format!("Fragmented large frame item #{i}"),
+                "body": format!("chunk-{i:02}-{}", "x".repeat(6000))
+            })
+        })
+        .collect();
+    let big_req = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 52,
+        "method": "tools/call",
+        "params": {
+            "name": "memory_remember",
+            "arguments": {
+                "capture_mode": "explicit",
+                "items": big_items
+            }
+        }
+    }))?;
+    assert!(big_req.len() > 90_000);
+    let mut payload = big_req.into_bytes();
+    payload.push(b'\n');
+    for chunk in payload.chunks(128) {
+        stdin_f.write_all(chunk).await?;
+        stdin_f.flush().await?;
+    }
+    let msg52 = read_line(&mut reader_f).await?;
+    assert_eq!(msg52["id"], 52);
+    assert_eq!(
+        msg52["result"]["isError"], false,
+        "unexpected msg52: {msg52}"
+    );
+
+    // Shut down promoted leader via kill, then spawn a fresh process to verify stale socket cleanup!
+    follower.kill().await?;
+    let _ = follower.wait().await;
+    assert!(
+        sock_path.exists(),
+        "stale mindex.sock remains after abrupt kill"
+    );
+
+    let (mut child2, mut stdin2, mut reader2) = spawn_stdio_child(&data_dir)?;
+    send_line(
+        &mut stdin2,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": { "name": "recovery-test", "version": "1.0" }
+            }
+        }),
+    )
+    .await?;
+    let init2 = read_line(&mut reader2).await?;
+    assert_eq!(init2["result"]["serverInfo"]["name"], "mindex");
+    send_line(
+        &mut stdin2,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await?;
+    send_line(
+        &mut stdin2,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "memory_namespaces", "arguments": {} }
+        }),
+    )
+    .await?;
+    let ns2 = read_line(&mut reader2).await?;
+    assert_eq!(ns2["result"]["structuredContent"]["count"], 1);
+
+    drop(stdin2);
+    let st2 = tokio::time::timeout(std::time::Duration::from_secs(10), child2.wait())
+        .await
+        .map_err(|_| anyhow!("recovered leader failed to exit"))??;
+    assert!(st2.success());
+    Ok(())
+}

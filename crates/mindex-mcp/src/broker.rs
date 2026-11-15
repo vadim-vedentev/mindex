@@ -1,22 +1,26 @@
 use crate::server::MindexServer;
 use anyhow::{Context, Result, anyhow};
+use futures::StreamExt;
 use mindex_query::QueryEngine;
 use mindex_store::{MemoryStore, StoreConfig};
 use rmcp::serve_server;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use tokio_util::sync::CancellationToken;
 
 const LOCK_FILE_NAME: &str = "mindex.lock";
 const SOCK_FILE_NAME: &str = "mindex.sock";
+const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Metadata recorded inside `mindex.lock` while the Leader owns `<data_dir>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,11 +34,22 @@ pub struct LockMetadata {
 pub struct LeaderLease {
     _lock_file: File,
     sock_path: PathBuf,
+    sock_unlinked: bool,
+}
+
+impl LeaderLease {
+    /// Removes `mindex.sock` eagerly before closing storage so late followers do not dial a closing daemon.
+    pub fn unlink_socket(&mut self) {
+        if !self.sock_unlinked {
+            let _ = std::fs::remove_file(&self.sock_path);
+            self.sock_unlinked = true;
+        }
+    }
 }
 
 impl Drop for LeaderLease {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.sock_path);
+        self.unlink_socket();
     }
 }
 
@@ -71,6 +86,7 @@ pub fn try_acquire_leader_lock(data_dir: &Path) -> Result<Option<(LeaderLease, P
                 LeaderLease {
                     _lock_file: file,
                     sock_path: sock_path.clone(),
+                    sock_unlinked: false,
                 },
                 sock_path,
             )))
@@ -82,16 +98,24 @@ pub fn try_acquire_leader_lock(data_dir: &Path) -> Result<Option<(LeaderLease, P
     }
 }
 
-/// Spawns a background UDS listener accepting Follower JSON-RPC streams and draining in-flight calls on shutdown.
-pub fn spawn_uds_listener(
-    sock_path: &Path,
-    server: MindexServer,
-    shutdown: CancellationToken,
-) -> Result<JoinHandle<()>> {
+fn bind_uds_listener(sock_path: &Path) -> Result<UnixListener> {
     let listener = UnixListener::bind(sock_path)
         .with_context(|| format!("failed to bind Unix socket {}", sock_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to chmod Unix socket {}", sock_path.display()))?;
+    }
+    Ok(listener)
+}
 
-    let handle = tokio::spawn(async move {
+fn spawn_uds_listener_with_readiness(
+    listener: UnixListener,
+    ready_rx: watch::Receiver<Option<MindexServer>>,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
         let mut active_clients: Vec<JoinHandle<()>> = Vec::new();
         loop {
             active_clients.retain(|h| !h.is_finished());
@@ -102,10 +126,28 @@ pub fn spawn_uds_listener(
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
-                            let srv = server.clone();
+                            let mut rx = ready_rx.clone();
                             let client_shutdown = shutdown.clone();
                             let h = tokio::spawn(async move {
-                                match serve_server(srv, tokio::io::split(stream)).await {
+                                let server = {
+                                    let existing = rx.borrow().clone();
+                                    if let Some(s) = existing {
+                                        s
+                                    } else {
+                                        tokio::select! {
+                                            _ = client_shutdown.cancelled() => return,
+                                            res = rx.wait_for(Option::is_some) => match res {
+                                                Ok(guard) => match guard.as_ref() {
+                                                    Some(s) => s.clone(),
+                                                    None => return,
+                                                },
+                                                Err(_) => return,
+                                            }
+                                        }
+                                    }
+                                };
+
+                                match serve_server(server, tokio::io::split(stream)).await {
                                     Ok(running) => {
                                         let cancel_handle = running.cancellation_token();
                                         let wait_fut = running.waiting();
@@ -131,7 +173,10 @@ pub fn spawn_uds_listener(
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "UDS accept error");
-                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            tokio::select! {
+                                _ = shutdown.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                            }
                         }
                     }
                 }
@@ -140,9 +185,23 @@ pub fn spawn_uds_listener(
         for h in active_clients {
             let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
         }
-    });
+    })
+}
 
-    Ok(handle)
+/// Spawns a background UDS listener accepting Follower JSON-RPC streams and draining in-flight calls on shutdown.
+pub fn spawn_uds_listener(
+    sock_path: &Path,
+    server: MindexServer,
+    shutdown: CancellationToken,
+) -> Result<JoinHandle<()>> {
+    let listener = bind_uds_listener(sock_path)?;
+    let (ready_tx, ready_rx) = watch::channel(Some(server));
+    let task = spawn_uds_listener_with_readiness(listener, ready_rx, shutdown.clone());
+    tokio::spawn(async move {
+        shutdown.cancelled().await;
+        drop(ready_tx);
+    });
+    Ok(task)
 }
 
 /// Runs `mindex stdio` using transparent UDS auto-broker leader election and failover.
@@ -158,9 +217,10 @@ pub async fn run_stdio_auto_broker(
         BrokerConnection::Leader {
             store,
             server,
-            lease,
+            mut lease,
             uds_task,
             uds_shutdown,
+            ready_tx,
         } => {
             tracing::debug!(data_dir = %data_dir.display(), "running mindex stdio as UDS Leader");
             let running = serve_server(server, rmcp::transport::stdio()).await?;
@@ -183,6 +243,8 @@ pub async fn run_stdio_auto_broker(
             }
             uds_shutdown.cancel();
             let _ = uds_task.await;
+            drop(ready_tx);
+            lease.unlink_socket();
             store.close().await?;
             drop(lease);
             Ok(())
@@ -201,27 +263,51 @@ enum BrokerConnection {
         lease: LeaderLease,
         uds_task: JoinHandle<()>,
         uds_shutdown: CancellationToken,
+        ready_tx: watch::Sender<Option<MindexServer>>,
     },
     Follower(UnixStream),
 }
 
 async fn start_leader(
     data_dir: &Path,
-    lease: LeaderLease,
+    mut lease: LeaderLease,
     sock_path: PathBuf,
 ) -> Result<BrokerConnection> {
-    let store = Arc::new(MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?);
-    let query = Arc::new(QueryEngine::new(Arc::clone(&store)));
-    let server = MindexServer::new(Arc::clone(&store), query);
+    // Bind mindex.sock immediately after acquiring flock so concurrent followers can connect
+    // right away and await store readiness rather than failing with ConnectionRefused/NotFound.
     let uds_shutdown = CancellationToken::new();
-    let uds_task = spawn_uds_listener(&sock_path, server.clone(), uds_shutdown.clone())?;
+    let listener = bind_uds_listener(&sock_path)?;
+    let (ready_tx, ready_rx) = watch::channel(None);
+    let uds_task = spawn_uds_listener_with_readiness(listener, ready_rx, uds_shutdown.clone());
+
+    let store = match MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await {
+        Ok(s) => Arc::new(s),
+        Err(err) => {
+            drop(ready_tx);
+            uds_shutdown.cancel();
+            let _ = uds_task.await;
+            lease.unlink_socket();
+            return Err(err.into());
+        }
+    };
+    let query = Arc::new(QueryEngine::new(Arc::clone(&store)));
+    let server = MindexServer::new(Arc::clone(&store), query).with_allow_external_paths(true);
+    let _ = ready_tx.send(Some(server.clone()));
     Ok(BrokerConnection::Leader {
         store,
         server,
         lease,
         uds_task,
         uds_shutdown,
+        ready_tx,
     })
+}
+
+async fn sleep_or_cancel(dur: Duration, shutdown: &CancellationToken) -> Result<()> {
+    tokio::select! {
+        _ = shutdown.cancelled() => Err(anyhow!("shutdown requested")),
+        _ = tokio::time::sleep(dur) => Ok(()),
+    }
 }
 
 async fn acquire_or_connect(
@@ -229,7 +315,7 @@ async fn acquire_or_connect(
     shutdown: CancellationToken,
 ) -> Result<((), BrokerConnection)> {
     let sock_path = data_dir.join(SOCK_FILE_NAME);
-    for attempt in 0..40_u32 {
+    for attempt in 0..60_u32 {
         if shutdown.is_cancelled() {
             return Err(anyhow!("shutdown requested during broker startup"));
         }
@@ -242,7 +328,7 @@ async fn acquire_or_connect(
             Err(err) => {
                 let backoff_ms = 10 + u64::from(attempt.min(8)) * 5;
                 tracing::trace!(attempt, error = %err, "waiting for UDS leader socket");
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                sleep_or_cancel(Duration::from_millis(backoff_ms), &shutdown).await?;
             }
         }
     }
@@ -258,17 +344,21 @@ struct PromotedLeaderGuard {
     uds_task: JoinHandle<()>,
     uds_shutdown: CancellationToken,
     local_server_task: JoinHandle<()>,
+    ready_tx: watch::Sender<Option<MindexServer>>,
     linger_secs: u64,
+    shutdown: CancellationToken,
 }
 
 impl PromotedLeaderGuard {
-    async fn shutdown(self) -> Result<()> {
+    async fn shutdown(mut self) -> Result<()> {
         if self.linger_secs > 0 {
-            tokio::time::sleep(Duration::from_secs(self.linger_secs)).await;
+            let _ = sleep_or_cancel(Duration::from_secs(self.linger_secs), &self.shutdown).await;
         }
         let _ = self.local_server_task.await;
         self.uds_shutdown.cancel();
         let _ = self.uds_task.await;
+        drop(self.ready_tx);
+        self.lease.unlink_socket();
         self.store.close().await?;
         drop(self.lease);
         Ok(())
@@ -277,21 +367,56 @@ impl PromotedLeaderGuard {
 
 enum BackendPipe {
     Uds(
-        BufReader<tokio::net::unix::OwnedReadHalf>,
+        FramedRead<tokio::net::unix::OwnedReadHalf, LinesCodec>,
         tokio::net::unix::OwnedWriteHalf,
     ),
     Local(
-        BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        FramedRead<tokio::io::ReadHalf<tokio::io::DuplexStream>, LinesCodec>,
         tokio::io::WriteHalf<tokio::io::DuplexStream>,
         PromotedLeaderGuard,
     ),
 }
 
+fn map_codec_err(err: LinesCodecError) -> std::io::Error {
+    match err {
+        LinesCodecError::MaxLineLengthExceeded => std::io::Error::new(
+            ErrorKind::InvalidData,
+            "IPC JSON-RPC line exceeded maximum frame length",
+        ),
+        LinesCodecError::Io(io_err) => io_err,
+    }
+}
+
 impl BackendPipe {
-    async fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+    fn from_uds(stream: UnixStream) -> Self {
+        let (r, w) = stream.into_split();
+        Self::Uds(
+            FramedRead::with_capacity(
+                r,
+                LinesCodec::new_with_max_length(MAX_IPC_FRAME_BYTES),
+                8192,
+            ),
+            w,
+        )
+    }
+
+    fn from_local(stream: tokio::io::DuplexStream, guard: PromotedLeaderGuard) -> Self {
+        let (r, w) = tokio::io::split(stream);
+        Self::Local(
+            FramedRead::with_capacity(
+                r,
+                LinesCodec::new_with_max_length(MAX_IPC_FRAME_BYTES),
+                8192,
+            ),
+            w,
+            guard,
+        )
+    }
+
+    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
         match self {
-            Self::Uds(r, _) => r.read_line(buf).await,
-            Self::Local(r, _, _) => r.read_line(buf).await,
+            Self::Uds(r, _) => r.next().await.transpose().map_err(map_codec_err),
+            Self::Local(r, _, _) => r.next().await.transpose().map_err(map_codec_err),
         }
     }
 
@@ -324,46 +449,99 @@ impl BackendPipe {
     }
 }
 
+#[derive(Clone)]
+struct InFlightRequest {
+    id: Value,
+    line: String,
+    idempotent: bool,
+}
+
+fn is_request_idempotent(parsed: &Value) -> bool {
+    match parsed.get("method").and_then(Value::as_str) {
+        Some("tools/call") => {
+            let params = parsed.get("params");
+            match params.and_then(|p| p.get("name")).and_then(Value::as_str) {
+                Some("memory_remember" | "memory_link") => false,
+                Some("memory_maintain") => {
+                    let action = params
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(|a| a.get("action"))
+                        .and_then(Value::as_str);
+                    !matches!(action, Some("import_jsonl" | "export_jsonl"))
+                }
+                _ => true,
+            }
+        }
+        _ => true,
+    }
+}
+
+async fn abort_non_idempotent_in_flight(
+    in_flight: &mut Vec<InFlightRequest>,
+    stdout: &mut tokio::io::Stdout,
+) -> Result<()> {
+    let mut kept = Vec::with_capacity(in_flight.len());
+    for req in in_flight.drain(..) {
+        if req.idempotent {
+            kept.push(req);
+        } else {
+            let err_msg = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "error": {
+                    "code": -32000,
+                    "message": "UDS leader disconnected while non-idempotent request was in flight; re-check store before retrying",
+                }
+            }))?;
+            stdout.write_all(err_msg.as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+        }
+    }
+    stdout.flush().await?;
+    *in_flight = kept;
+    Ok(())
+}
+
 async fn run_follower_proxy(
     data_dir: PathBuf,
     initial_stream: UnixStream,
     linger_secs: u64,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let (r, w) = initial_stream.into_split();
-    let mut backend: Option<BackendPipe> = Some(BackendPipe::Uds(BufReader::new(r), w));
-    let mut stdin_reader = BufReader::new(tokio::io::stdin());
+    let mut backend: Option<BackendPipe> = Some(BackendPipe::from_uds(initial_stream));
+    let mut stdin_reader = FramedRead::with_capacity(
+        tokio::io::stdin(),
+        LinesCodec::new_with_max_length(MAX_IPC_FRAME_BYTES),
+        8192,
+    );
     let mut stdout = tokio::io::stdout();
 
     let mut init_params: Option<Value> = None;
     let mut saw_initialized = false;
-    let mut in_flight: Vec<(Value, String)> = Vec::new();
+    let mut in_flight: Vec<InFlightRequest> = Vec::new();
     let mut stdin_closed = false;
-    let mut stdin_buf = String::new();
-    let mut backend_buf = String::new();
 
     loop {
         if stdin_closed && in_flight.is_empty() {
             break;
         }
 
-        stdin_buf.clear();
-        backend_buf.clear();
-
         tokio::select! {
             _ = shutdown.cancelled() => {
                 break;
             }
-            read_res = stdin_reader.read_line(&mut stdin_buf), if !stdin_closed => {
+            read_res = stdin_reader.next(), if !stdin_closed => {
                 match read_res {
-                    Ok(0) => {
+                    None => {
                         stdin_closed = true;
                     }
-                    Ok(_) => {
-                        let trimmed = stdin_buf.trim();
+                    Some(Err(err)) => return Err(map_codec_err(err).into()),
+                    Some(Ok(line)) => {
+                        let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
                         }
+                        let mut pending: Option<InFlightRequest> = None;
                         if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
                             let method = parsed.get("method").and_then(Value::as_str);
                             if method == Some("initialize") {
@@ -372,12 +550,18 @@ async fn run_follower_proxy(
                                 saw_initialized = true;
                             }
                             if let Some(id) = parsed.get("id").filter(|v| !v.is_null()) {
-                                in_flight.push((id.clone(), trimmed.to_owned()));
+                                pending = Some(InFlightRequest {
+                                    id: id.clone(),
+                                    line: trimmed.to_owned(),
+                                    idempotent: is_request_idempotent(&parsed),
+                                });
                             }
                         }
+
                         if backend.is_none() {
-                            backend = Some(
-                                reconnect_or_promote(
+                            let promoted = tokio::select! {
+                                _ = shutdown.cancelled() => break,
+                                res = reconnect_or_promote(
                                     &data_dir,
                                     None,
                                     &init_params,
@@ -385,16 +569,20 @@ async fn run_follower_proxy(
                                     &in_flight,
                                     linger_secs,
                                     &shutdown,
-                                )
-                                .await?,
-                            );
-                        } else if let Some(ref mut pipe) = backend
+                                ) => res?,
+                            };
+                            backend = Some(promoted);
+                        }
+
+                        if let Some(ref mut pipe) = backend
                             && let Err(err) = pipe.write_line(trimmed).await
                         {
                             tracing::debug!(error = %err, "backend write failed; promoting or reconnecting");
                             let old = backend.take();
-                            backend = Some(
-                                reconnect_or_promote(
+                            abort_non_idempotent_in_flight(&mut in_flight, &mut stdout).await?;
+                            let mut next_pipe = tokio::select! {
+                                _ = shutdown.cancelled() => break,
+                                res = reconnect_or_promote(
                                     &data_dir,
                                     old,
                                     &init_params,
@@ -402,33 +590,39 @@ async fn run_follower_proxy(
                                     &in_flight,
                                     linger_secs,
                                     &shutdown,
-                                )
-                                .await?,
-                            );
+                                ) => res?,
+                            };
+                            next_pipe.write_line(trimmed).await?;
+                            backend = Some(next_pipe);
+                        }
+
+                        if let Some(req) = pending {
+                            in_flight.push(req);
                         }
                     }
-                    Err(err) => return Err(err.into()),
                 }
             }
             back_res = async {
                 match backend.as_mut() {
-                    Some(pipe) => pipe.read_line(&mut backend_buf).await,
+                    Some(pipe) => pipe.next_line().await,
                     None => std::future::pending().await,
                 }
             }, if backend.is_some() => {
                 match back_res {
-                    Ok(0) => {
+                    Ok(None) => {
                         let old = backend.take();
                         if let Some(old_pipe) = old {
                             old_pipe.close().await?;
                         }
+                        abort_non_idempotent_in_flight(&mut in_flight, &mut stdout).await?;
                         if in_flight.is_empty() {
                             // Lazy failover: remain disconnected until either stdin closes or next request arrives.
                             continue;
                         }
-                        tracing::debug!("UDS leader disconnected with pending requests; promoting or reconnecting");
-                        backend = Some(
-                            reconnect_or_promote(
+                        tracing::debug!("UDS leader disconnected with pending idempotent requests; promoting or reconnecting");
+                        let promoted = tokio::select! {
+                            _ = shutdown.cancelled() => break,
+                            res = reconnect_or_promote(
                                 &data_dir,
                                 None,
                                 &init_params,
@@ -436,19 +630,19 @@ async fn run_follower_proxy(
                                 &in_flight,
                                 linger_secs,
                                 &shutdown,
-                            )
-                            .await?,
-                        );
+                            ) => res?,
+                        };
+                        backend = Some(promoted);
                     }
-                    Ok(_) => {
-                        let trimmed = backend_buf.trim();
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
                         }
                         if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
                             && let Some(id) = parsed.get("id")
                         {
-                            in_flight.retain(|(pending_id, _)| pending_id != id);
+                            in_flight.retain(|req| &req.id != id);
                         }
                         stdout.write_all(trimmed.as_bytes()).await?;
                         stdout.write_all(b"\n").await?;
@@ -459,13 +653,15 @@ async fn run_follower_proxy(
                         if let Some(old_pipe) = old {
                             let _ = old_pipe.close().await;
                         }
+                        abort_non_idempotent_in_flight(&mut in_flight, &mut stdout).await?;
                         if in_flight.is_empty() {
                             tracing::debug!(error = %err, "idle backend closed; deferring reconnect");
                             continue;
                         }
                         tracing::debug!(error = %err, "backend read error; reconnecting");
-                        backend = Some(
-                            reconnect_or_promote(
+                        let promoted = tokio::select! {
+                            _ = shutdown.cancelled() => break,
+                            res = reconnect_or_promote(
                                 &data_dir,
                                 None,
                                 &init_params,
@@ -473,9 +669,9 @@ async fn run_follower_proxy(
                                 &in_flight,
                                 linger_secs,
                                 &shutdown,
-                            )
-                            .await?,
-                        );
+                            ) => res?,
+                        };
+                        backend = Some(promoted);
                     }
                 }
             }
@@ -494,7 +690,7 @@ async fn reconnect_or_promote(
     old_backend: Option<BackendPipe>,
     init_params: &Option<Value>,
     saw_initialized: bool,
-    in_flight: &[(Value, String)],
+    in_flight: &[InFlightRequest],
     linger_secs: u64,
     shutdown: &CancellationToken,
 ) -> Result<BackendPipe> {
@@ -504,6 +700,9 @@ async fn reconnect_or_promote(
 
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..8_u32 {
+        if shutdown.is_cancelled() {
+            return Err(anyhow!("shutdown requested during failover"));
+        }
         match try_establish_failover_backend(
             data_dir,
             init_params,
@@ -518,7 +717,7 @@ async fn reconnect_or_promote(
             Err(err) => {
                 tracing::debug!(attempt, error = %err, "transient failover error; retrying");
                 last_err = Some(err);
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                sleep_or_cancel(Duration::from_millis(15), shutdown).await?;
             }
         }
     }
@@ -530,22 +729,20 @@ async fn try_establish_failover_backend(
     data_dir: &Path,
     init_params: &Option<Value>,
     saw_initialized: bool,
-    in_flight: &[(Value, String)],
+    in_flight: &[InFlightRequest],
     linger_secs: u64,
     shutdown: &CancellationToken,
 ) -> Result<BackendPipe> {
     let (_, conn) = acquire_or_connect(data_dir, shutdown.clone()).await?;
     let mut next = match conn {
-        BrokerConnection::Follower(stream) => {
-            let (r, w) = stream.into_split();
-            BackendPipe::Uds(BufReader::new(r), w)
-        }
+        BrokerConnection::Follower(stream) => BackendPipe::from_uds(stream),
         BrokerConnection::Leader {
             store,
             server,
             lease,
             uds_task,
             uds_shutdown,
+            ready_tx,
         } => {
             let (client_io, server_io) = tokio::io::duplex(65_536);
             let local_server_task = tokio::spawn(async move {
@@ -558,16 +755,17 @@ async fn try_establish_failover_backend(
                     }
                 }
             });
-            let (cr, cw) = tokio::io::split(client_io);
             let guard = PromotedLeaderGuard {
                 store,
                 lease,
                 uds_task,
                 uds_shutdown,
                 local_server_task,
+                ready_tx,
                 linger_secs,
+                shutdown: shutdown.clone(),
             };
-            BackendPipe::Local(BufReader::new(cr), cw, guard)
+            BackendPipe::from_local(client_io, guard)
         }
     };
 
@@ -583,20 +781,18 @@ async fn try_establish_failover_backend(
             let _ = next.close().await;
             return Err(err.into());
         }
-        let mut resp_line = String::new();
         loop {
-            resp_line.clear();
-            let n = match next.read_line(&mut resp_line).await {
-                Ok(n) => n,
+            let line_opt = match next.next_line().await {
+                Ok(v) => v,
                 Err(err) => {
                     let _ = next.close().await;
                     return Err(err.into());
                 }
             };
-            if n == 0 {
+            let Some(resp_line) = line_opt else {
                 let _ = next.close().await;
                 return Err(anyhow!("EOF while replaying initialize after failover"));
-            }
+            };
             if let Ok(parsed) = serde_json::from_str::<Value>(resp_line.trim())
                 && parsed.get("id").and_then(Value::as_str) == Some(synthetic_id)
             {
@@ -615,8 +811,8 @@ async fn try_establish_failover_backend(
         }
     }
 
-    for (_, line) in in_flight {
-        if let Err(err) = next.write_line(line).await {
+    for req in in_flight.iter().filter(|r| r.idempotent) {
+        if let Err(err) = next.write_line(&req.line).await {
             let _ = next.close().await;
             return Err(err.into());
         }
@@ -632,9 +828,23 @@ pub async fn call_tool_over_uds(
     arguments: Value,
 ) -> Result<Value> {
     let sock_path = data_dir.join(SOCK_FILE_NAME);
-    let stream = UnixStream::connect(&sock_path)
-        .await
-        .with_context(|| format!("failed to connect to {}", sock_path.display()))?;
+    let mut last_err: Option<std::io::Error> = None;
+    let stream = 'connect: {
+        for attempt in 0..40_u32 {
+            match UnixStream::connect(&sock_path).await {
+                Ok(s) => break 'connect s,
+                Err(err) => {
+                    let backoff_ms = 10 + u64::from(attempt.min(8)) * 5;
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
+            }
+        }
+        return Err(last_err
+            .map(|e| anyhow!(e))
+            .unwrap_or_else(|| anyhow!("connect retry exhausted")))
+        .with_context(|| format!("failed to connect to {}", sock_path.display()));
+    };
     call_tool_over_rw(tokio::io::split(stream), tool_name, arguments).await
 }
 
@@ -647,7 +857,11 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut reader = BufReader::new(read_half);
+    let mut reader = FramedRead::with_capacity(
+        read_half,
+        LinesCodec::new_with_max_length(MAX_IPC_FRAME_BYTES),
+        8192,
+    );
     let req = serde_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -669,16 +883,22 @@ where
     write_half.write_all(b"\n").await?;
     write_half.flush().await?;
 
-    let mut resp_line = String::new();
-    let n = reader.read_line(&mut resp_line).await?;
-    if n == 0 {
-        return Err(anyhow!("EOF waiting for tool response on UDS"));
+    while let Some(frame) = reader.next().await {
+        let resp_line = frame.map_err(map_codec_err)?;
+        let trimmed = resp_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(trimmed)?;
+        if val.get("id") != Some(&json!(1)) {
+            continue;
+        }
+        if let Some(err) = val.get("error") {
+            return Err(anyhow!("MCP error from daemon: {err}"));
+        }
+        return Ok(val["result"].clone());
     }
-    let val: Value = serde_json::from_str(resp_line.trim())?;
-    if let Some(err) = val.get("error") {
-        return Err(anyhow!("MCP error from daemon: {err}"));
-    }
-    Ok(val["result"].clone())
+    Err(anyhow!("EOF waiting for tool response on UDS"))
 }
 
 /// Runs Streamable HTTP server while holding `mindex.lock` and also serving `mindex.sock` for local `stdio` sharing.
@@ -687,18 +907,33 @@ pub async fn run_http_leader(
     addr: std::net::SocketAddr,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let Some((lease, sock_path)) = try_acquire_leader_lock(&data_dir)? else {
+    let Some((mut lease, sock_path)) = try_acquire_leader_lock(&data_dir)? else {
         return Err(anyhow!(
             "another mindex leader already holds lock in {}",
             data_dir.display()
         ));
     };
-    let store = Arc::new(MemoryStore::open(StoreConfig::new(data_dir.clone())).await?);
-    let query = Arc::new(QueryEngine::new(Arc::clone(&store)));
-    let server = MindexServer::new(Arc::clone(&store), query);
 
     let uds_shutdown = shutdown.child_token();
-    let uds_task = spawn_uds_listener(&sock_path, server.clone(), uds_shutdown.clone())?;
+    let listener = bind_uds_listener(&sock_path)?;
+    let (ready_tx, ready_rx) = watch::channel(None);
+    let uds_task = spawn_uds_listener_with_readiness(listener, ready_rx, uds_shutdown.clone());
+
+    let store = match MemoryStore::open(StoreConfig::new(data_dir.clone())).await {
+        Ok(s) => Arc::new(s),
+        Err(err) => {
+            drop(ready_tx);
+            uds_shutdown.cancel();
+            let _ = uds_task.await;
+            lease.unlink_socket();
+            return Err(err.into());
+        }
+    };
+    let query = Arc::new(QueryEngine::new(Arc::clone(&store)));
+    // HTTP server isolates paths inside data_dir; local UDS CLI connections allow arbitrary paths.
+    let http_server = MindexServer::new(Arc::clone(&store), query);
+    let uds_server = http_server.clone().with_allow_external_paths(true);
+    let _ = ready_tx.send(Some(uds_server));
 
     tracing::info!(
         addr = %addr,
@@ -707,9 +942,11 @@ pub async fn run_http_leader(
         "serving mindex (Streamable HTTP + UDS broker)"
     );
 
-    let http_res = crate::server::serve_http(addr, server, shutdown.clone()).await;
+    let http_res = crate::server::serve_http(addr, http_server, shutdown.clone()).await;
     uds_shutdown.cancel();
     let _ = uds_task.await;
+    drop(ready_tx);
+    lease.unlink_socket();
     store.close().await?;
     drop(lease);
     http_res?;

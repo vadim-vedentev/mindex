@@ -77,12 +77,45 @@ fn resolve_data_dir(explicit: Option<PathBuf>, local: bool) -> PathBuf {
         .join("mindex")
 }
 
+async fn call_uds_checked(data_dir: &Path, tool_name: &str, arguments: Value) -> Result<Value> {
+    let res = call_tool_over_uds(data_dir, tool_name, arguments).await?;
+    if res.get("isError").and_then(Value::as_bool) == Some(true) {
+        let msg = res["structuredContent"]["message"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| res.to_string());
+        return Err(anyhow::anyhow!("MCP tool {tool_name} failed: {msg}"));
+    }
+    Ok(res)
+}
+
 async fn run_inspect(
     data_dir: &Path,
     prefix: Option<&str>,
     limit: usize,
     as_json: bool,
 ) -> Result<()> {
+    if !data_dir.exists() {
+        let payload = json!({
+            "exists": false,
+            "stats": {
+                "data_dir": data_dir.display().to_string(),
+                "total_memories": 0,
+                "namespaces": 0,
+                "pending_fts_docs": 0
+            },
+            "namespaces": [],
+            "recent": [],
+        });
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!("mindex data_dir: {} (not initialized)", data_dir.display());
+            println!("memories: 0 | namespaces: 0 | pending_fts: 0");
+        }
+        return Ok(());
+    }
+
     let payload: Value = if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
         let store =
             std::sync::Arc::new(MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?);
@@ -103,16 +136,17 @@ async fn run_inspect(
         store.close().await?;
         drop(lease);
         json!({
+            "exists": true,
             "stats": stats,
             "namespaces": namespaces,
             "recent": recent.hits,
         })
     } else {
         let stats =
-            call_tool_over_uds(data_dir, "memory_maintain", json!({ "action": "stats" })).await?;
+            call_uds_checked(data_dir, "memory_maintain", json!({ "action": "stats" })).await?;
         let namespaces =
-            call_tool_over_uds(data_dir, "memory_namespaces", json!({ "prefix": prefix })).await?;
-        let recent = call_tool_over_uds(
+            call_uds_checked(data_dir, "memory_namespaces", json!({ "prefix": prefix })).await?;
+        let recent = call_uds_checked(
             data_dir,
             "memory_query",
             json!({
@@ -123,6 +157,7 @@ async fn run_inspect(
         )
         .await?;
         json!({
+            "exists": true,
             "stats": stats["structuredContent"],
             "namespaces": namespaces["structuredContent"]["namespaces"],
             "recent": recent["structuredContent"]["hits"],
@@ -158,64 +193,102 @@ async fn run_inspect(
     Ok(())
 }
 
-async fn run_export(data_dir: &Path, path: &Path) -> Result<()> {
-    let out = if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
-        let store = MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?;
-        let count = store.export_jsonl(path)?;
-        store.close().await?;
+async fn run_leader_or_uds<F, Fut>(
+    data_dir: &Path,
+    direct: F,
+    uds_tool: &str,
+    uds_args: Value,
+) -> Result<Value>
+where
+    F: FnOnce(std::sync::Arc<MemoryStore>) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
+        let store =
+            std::sync::Arc::new(MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?);
+        let res = direct(std::sync::Arc::clone(&store)).await;
+        let close_res = store.close().await;
         drop(lease);
-        json!({ "records_exported": count, "path": path.display().to_string() })
+        close_res?;
+        res
     } else {
-        let res = call_tool_over_uds(
-            data_dir,
-            "memory_maintain",
-            json!({ "action": "export_jsonl", "path": path.display().to_string() }),
-        )
-        .await?;
-        res["structuredContent"].clone()
-    };
+        let res = call_uds_checked(data_dir, uds_tool, uds_args).await?;
+        Ok(res["structuredContent"].clone())
+    }
+}
+
+async fn run_export(data_dir: &Path, path: &Path) -> Result<()> {
+    let path_owned = path.to_path_buf();
+    let out = run_leader_or_uds(
+        data_dir,
+        move |store| async move {
+            let p = path_owned.clone();
+            let count = tokio::task::spawn_blocking(move || store.export_jsonl(&p)).await??;
+            Ok(json!({ "records_exported": count, "path": path_owned.display().to_string() }))
+        },
+        "memory_maintain",
+        json!({ "action": "export_jsonl", "path": path.display().to_string() }),
+    )
+    .await?;
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 
 async fn run_import(data_dir: &Path, path: &Path) -> Result<()> {
-    let out = if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
-        let store = MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?;
-        let (memories, edges) = store.import_jsonl(path).await?;
-        store.close().await?;
-        drop(lease);
-        json!({ "memories_imported": memories, "edges_imported": edges, "path": path.display().to_string() })
-    } else {
-        let res = call_tool_over_uds(
-            data_dir,
-            "memory_maintain",
-            json!({ "action": "import_jsonl", "path": path.display().to_string() }),
-        )
-        .await?;
-        res["structuredContent"].clone()
-    };
+    let path_owned = path.to_path_buf();
+    let out = run_leader_or_uds(
+        data_dir,
+        move |store| async move {
+            let (memories, edges) = store.import_jsonl(&path_owned).await?;
+            Ok(json!({
+                "memories_imported": memories,
+                "edges_imported": edges,
+                "path": path_owned.display().to_string(),
+            }))
+        },
+        "memory_maintain",
+        json!({ "action": "import_jsonl", "path": path.display().to_string() }),
+    )
+    .await?;
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 
 async fn run_rebuild_fts(data_dir: &Path) -> Result<()> {
-    let out = if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
-        let store = MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?;
-        let indexed = store.rebuild_fts().await?;
-        store.close().await?;
-        drop(lease);
-        json!({ "indexed_items": indexed })
-    } else {
-        let res = call_tool_over_uds(
-            data_dir,
-            "memory_maintain",
-            json!({ "action": "rebuild_fts" }),
-        )
-        .await?;
-        res["structuredContent"].clone()
-    };
+    let out = run_leader_or_uds(
+        data_dir,
+        |store| async move {
+            let indexed = store.rebuild_fts().await?;
+            Ok(json!({ "indexed_items": indexed }))
+        },
+        "memory_maintain",
+        json!({ "action": "rebuild_fts" }),
+    )
+    .await?;
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[tokio::main]
@@ -233,9 +306,8 @@ async fn main() -> Result<()> {
     let ct = CancellationToken::new();
     let ct_sig = ct.clone();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            ct_sig.cancel();
-        }
+        wait_for_shutdown_signal().await;
+        ct_sig.cancel();
     });
 
     match cli.command.unwrap_or(Commands::Stdio { linger_secs: 0 }) {
