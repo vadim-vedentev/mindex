@@ -4,8 +4,8 @@ use crate::types::{
 };
 use chrono::Utc;
 use mindex_core::{
-    EdgeAssertion, EdgeKind, EffectiveState, MemoryCard, MemoryId, MemoryItem, MemoryKind,
-    RefTarget, estimate_tokens,
+    BOOST_BODY, BOOST_REFS, BOOST_SUMMARY, BOOST_TAGS, EdgeAssertion, EdgeKind, EffectiveState,
+    MemoryCard, MemoryId, MemoryItem, MemoryKind, RefTarget, estimate_tokens, tokenize_code_ident,
 };
 use mindex_store::{CompactNodeMeta, MemoryStore};
 use std::cmp::Ordering;
@@ -134,24 +134,23 @@ impl QueryEngine {
                         .collect();
                     if !missing.is_empty() {
                         for (item, _) in self.store.get_many(&missing)? {
-                            let summary_hits = mindex_core::tokenize_code_ident(&item.summary)
-                                .into_iter()
-                                .filter(|t| q_tokens.contains(t))
-                                .collect::<HashSet<_>>()
-                                .len();
-                            let body_hits = mindex_core::tokenize_code_ident(&item.body)
-                                .into_iter()
-                                .filter(|t| q_tokens.contains(t))
-                                .collect::<HashSet<_>>()
-                                .len();
-                            let tag_hits = item
-                                .tags
+                            let summary_hits =
+                                count_token_hits(std::iter::once(item.summary.as_str()), &q_tokens);
+                            let tag_hits =
+                                count_token_hits(item.tags.iter().map(String::as_str), &q_tokens);
+                            let ref_tokens: Vec<String> = item
+                                .references
                                 .iter()
-                                .filter(|t| q_tokens.contains(&t.to_ascii_lowercase()))
-                                .count();
-                            let weighted = (summary_hits as f32) * 2.5
-                                + (tag_hits as f32) * 1.5
-                                + (body_hits as f32);
+                                .map(RefTarget::search_tokens)
+                                .collect();
+                            let ref_hits =
+                                count_token_hits(ref_tokens.iter().map(String::as_str), &q_tokens);
+                            let body_hits =
+                                count_token_hits(std::iter::once(item.body.as_str()), &q_tokens);
+                            let weighted = summary_hits * BOOST_SUMMARY
+                                + tag_hits * BOOST_TAGS
+                                + ref_hits * BOOST_REFS
+                                + body_hits * BOOST_BODY;
                             if weighted > 0.0 {
                                 let norm = weighted / (weighted + 2.0);
                                 let entry = signals.entry(item.id).or_default();
@@ -973,6 +972,18 @@ impl QueryEngine {
         }
         chain
     }
+}
+
+fn count_token_hits<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    q_tokens: &HashSet<String>,
+) -> f32 {
+    texts
+        .into_iter()
+        .flat_map(tokenize_code_ident)
+        .filter(|t| q_tokens.contains(t))
+        .collect::<HashSet<_>>()
+        .len() as f32
 }
 
 fn encode_cursor(score: f32, id: MemoryId, now_ms: u64) -> String {

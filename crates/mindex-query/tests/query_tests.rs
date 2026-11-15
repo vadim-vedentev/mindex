@@ -554,3 +554,99 @@ async fn cursor_pagination_full_edges_dag_history_and_context_bundle() -> Result
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn query_with_reference_overflow_scores_tags_and_refs_via_boosts()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = Arc::new(MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?);
+    let engine = QueryEngine::new(Arc::clone(&store));
+    let explicit = CaptureSource {
+        agent: None,
+        session_id: None,
+        mode: CaptureMode::Explicit,
+    };
+
+    // Anchor target items on `src/canary_overflow.rs`: one matches `camel` only via tokenized tag
+    // (`BOOST_TAGS = 2.0`), one matches `camel` only via tokenized extra reference (`BOOST_REFS = 1.5`).
+    let ref_match = store
+        .remember(MemoryDraft {
+            summary: Some("Unrelated baseline summary alpha".to_owned()),
+            body: Some("Unrelated baseline body".to_owned()),
+            namespace: "overflow".to_owned(),
+            kind: MemoryKind::Observation,
+            tags: vec![],
+            references: vec![
+                RefTarget::FileSpan {
+                    path: "src/canary_overflow.rs".to_owned(),
+                    line_start: None,
+                    line_end: None,
+                },
+                RefTarget::Uri {
+                    scheme: "crate".to_owned(),
+                    value: "camel_helper".to_owned(),
+                },
+            ],
+            source: explicit.clone(),
+            relations: vec![],
+        })
+        .await?;
+
+    let tag_match = store
+        .remember(MemoryDraft {
+            summary: Some("Unrelated baseline summary beta".to_owned()),
+            body: Some("Unrelated baseline body".to_owned()),
+            namespace: "overflow".to_owned(),
+            kind: MemoryKind::Observation,
+            tags: vec!["camel_bridge".to_owned()],
+            references: vec![RefTarget::FileSpan {
+                path: "src/canary_overflow.rs".to_owned(),
+                line_start: None,
+                line_end: None,
+            }],
+            source: explicit.clone(),
+            relations: vec![],
+        })
+        .await?;
+
+    // Saturate Tantivy top-1000 lexical hits across all fields with noise NOT anchored to `src/canary_overflow.rs`.
+    for chunk_start in (0..1050).step_by(210) {
+        let drafts = (chunk_start..chunk_start + 210)
+            .map(|i| MemoryDraft {
+                summary: Some(format!("camel overload summary {i}")),
+                body: Some("camel camel camel camel high frequency noise".to_owned()),
+                namespace: "overflow".to_owned(),
+                kind: MemoryKind::Fact,
+                tags: vec!["camel_noise".to_owned()],
+                references: vec![RefTarget::Uri {
+                    scheme: "crate".to_owned(),
+                    value: "camel_noise".to_owned(),
+                }],
+                source: explicit.clone(),
+                relations: vec![],
+            })
+            .collect();
+        store.remember_batch(drafts).await?;
+    }
+    store.flush().await?;
+
+    let res = engine.query(MemoryQuery {
+        query: Some("camel".to_owned()),
+        reference: Some(RefQuery {
+            kind: Some(RefTarget::KIND_FILE_SPAN),
+            value: "src/canary_overflow.rs".to_owned(),
+        }),
+        namespace: Some(Namespace::parse("overflow")?),
+        associate_depth: 0,
+        limit: 10,
+        ..MemoryQuery::default()
+    })?;
+
+    assert_eq!(res.hits.len(), 2);
+    assert_eq!(res.hits[0].card.id, tag_match.item.id);
+    assert_eq!(res.hits[1].card.id, ref_match.item.id);
+    assert!(res.hits[0].score > res.hits[1].score);
+
+    store.close().await?;
+    Ok(())
+}
