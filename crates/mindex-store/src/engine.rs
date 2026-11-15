@@ -13,6 +13,7 @@ use mindex_core::{
     CaptureMode, CompactEdge, EdgeAssertion, EdgeKind, EffectiveState, MemoryCard, MemoryDraft,
     MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget, build_edge_assertion, hamming_distance,
     scrub_edge, scrub_item, validate_and_build, validate_edge_record, validate_item_record,
+    validate_item_structure,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -235,8 +236,8 @@ impl<B: KvBackend> MemoryStore<B> {
             let _ = self.rebuild_fts().await?;
         } else if !replay_items.is_empty() {
             for item in replay_items {
-                let generation = self.hot_delta.insert(Arc::clone(&item));
-                self.fts.enqueue(generation, item, true).await?;
+                self.hot_delta.insert(Arc::clone(&item));
+                self.fts.enqueue(item, true).await?;
             }
             self.fts.flush().await?;
         }
@@ -315,10 +316,8 @@ impl<B: KvBackend> MemoryStore<B> {
         drop(dedup_guard);
 
         let item_arc = Arc::new(item);
-        let generation = self.hot_delta.insert(Arc::clone(&item_arc));
-        self.fts
-            .enqueue(generation, Arc::clone(&item_arc), false)
-            .await?;
+        self.hot_delta.insert(Arc::clone(&item_arc));
+        self.fts.enqueue(Arc::clone(&item_arc), false).await?;
 
         let state = self.hot_graph.effective_state(item_arc.id, None);
         Ok(RememberOutcome {
@@ -479,8 +478,8 @@ impl<B: KvBackend> MemoryStore<B> {
         drop(guards);
 
         for item_arc in persisted_arcs {
-            let generation = self.hot_delta.insert(Arc::clone(&item_arc));
-            self.fts.enqueue(generation, item_arc, false).await?;
+            self.hot_delta.insert(Arc::clone(&item_arc));
+            self.fts.enqueue(item_arc, false).await?;
         }
 
         let mut outcomes = Vec::with_capacity(slots.len());
@@ -972,10 +971,12 @@ impl<B: KvBackend> MemoryStore<B> {
         }
     }
 
-    /// Scans all persisted memories and edges on a single snapshot to report leaked secrets.
+    /// Scans all persisted memories and edges on a single snapshot to report leaked secrets,
+    /// structural payload violations, self-relations, and dangling edge endpoints.
     pub fn scrub(&self) -> Result<ScrubReport, StoreError> {
         let tx = self.backend.begin_read()?;
         let mut report = ScrubReport::default();
+        let mut seen_items = HashSet::new();
 
         {
             let mut iter = tx.range(&[PREFIX_MEM], &[PREFIX_MEM + 1])?;
@@ -984,12 +985,17 @@ impl<B: KvBackend> MemoryStore<B> {
                 let raw = iter.value_ref()?;
                 let item = decode_item(&raw)?;
                 report.scanned_items += 1;
-                let rules = scrub_item(&item);
+                seen_items.insert(item.id);
+                let mut rules: Vec<String> =
+                    scrub_item(&item).into_iter().map(str::to_owned).collect();
+                if let Err(err) = validate_item_structure(&item) {
+                    rules.push(format!("invalid_payload:{err}"));
+                }
                 if !rules.is_empty() {
                     report.findings.push(ScrubFinding {
                         record_type: "memory".to_owned(),
                         id: item.id,
-                        rules: rules.into_iter().map(str::to_owned).collect(),
+                        rules,
                     });
                 }
                 iter.next()?;
@@ -1002,12 +1008,22 @@ impl<B: KvBackend> MemoryStore<B> {
                 let raw = iter.value_ref()?;
                 let edge = decode_edge(&raw)?;
                 report.scanned_edges += 1;
-                let rules = scrub_edge(&edge);
+                let mut rules: Vec<String> =
+                    scrub_edge(&edge).into_iter().map(str::to_owned).collect();
+                if edge.from == edge.to {
+                    rules.push("self_relation".to_owned());
+                }
+                if !seen_items.contains(&edge.from) {
+                    rules.push("dangling_from".to_owned());
+                }
+                if !seen_items.contains(&edge.to) {
+                    rules.push("dangling_to".to_owned());
+                }
                 if !rules.is_empty() {
                     report.findings.push(ScrubFinding {
                         record_type: "edge".to_owned(),
                         id: edge.id,
-                        rules: rules.into_iter().map(str::to_owned).collect(),
+                        rules,
                     });
                 }
                 iter.next()?;
@@ -1220,8 +1236,8 @@ impl<B: KvBackend> MemoryStore<B> {
         for item in batch {
             self.hot_graph.insert_item(&item);
             let arc = Arc::new(item);
-            let gen_id = self.hot_delta.insert(Arc::clone(&arc));
-            self.fts.enqueue(gen_id, arc, true).await?;
+            self.hot_delta.insert(Arc::clone(&arc));
+            self.fts.enqueue(arc, true).await?;
         }
         Ok(count)
     }

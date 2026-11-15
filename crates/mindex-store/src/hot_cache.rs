@@ -1,4 +1,3 @@
-use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use mindex_core::{
     BOOST_BODY, BOOST_REFS, BOOST_SUMMARY, BOOST_TAGS, CaptureMode, CompactEdge, EdgeAssertion,
@@ -435,8 +434,7 @@ impl HotGraphCache {
             }
             let bucket = entry.value();
             let peers: Vec<MemoryId> = bucket.ids.iter().rev().take(cap_peers).copied().collect();
-            let truncated = bucket.truncated || cap_peers > bucket.ids.len();
-            out.push((*kind, canon.clone(), peers, bucket.truncated && truncated));
+            out.push((*kind, canon.clone(), peers, bucket.truncated));
         }
         out
     }
@@ -469,7 +467,6 @@ impl HotGraphCache {
 
 #[derive(Debug, Clone)]
 struct PendingDoc {
-    generation: u64,
     item: Arc<MemoryItem>,
     term_weights: HashMap<String, f32>,
 }
@@ -477,8 +474,6 @@ struct PendingDoc {
 /// Lock-free recent-writes lexical buffer with mini inverted postings index
 /// guaranteeing immediate read-your-writes visibility before Tantivy commits segments.
 pub struct HotDeltaBuffer {
-    next_gen: AtomicU64,
-    committed_gen: ArcSwap<u64>,
     docs: DashMap<MemoryId, PendingDoc>,
     postings: DashMap<String, HashSet<MemoryId>>,
 }
@@ -493,17 +488,13 @@ impl HotDeltaBuffer {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            next_gen: AtomicU64::new(1),
-            committed_gen: ArcSwap::from_pointee(0),
             docs: DashMap::new(),
             postings: DashMap::new(),
         }
     }
 
-    /// Registers a newly committed KV item in the RAM lexical delta buffer
-    /// and returns its monotonic indexing generation.
-    pub fn insert(&self, item: Arc<MemoryItem>) -> u64 {
-        let generation = self.next_gen.fetch_add(1, Ordering::SeqCst);
+    /// Registers a newly committed KV item in the RAM lexical delta buffer.
+    pub fn insert(&self, item: Arc<MemoryItem>) {
         let mut term_weights: HashMap<String, f32> = HashMap::new();
 
         for tok in tokenize_code_ident(&item.summary) {
@@ -528,15 +519,7 @@ impl HotDeltaBuffer {
             self.postings.entry(tok.clone()).or_default().insert(id);
         }
 
-        self.docs.insert(
-            id,
-            PendingDoc {
-                generation,
-                item,
-                term_weights,
-            },
-        );
-        generation
+        self.docs.insert(id, PendingDoc { item, term_weights });
     }
 
     /// Evicts specific committed `MemoryId`s from the delta buffer while preserving newer items.
@@ -551,17 +534,6 @@ impl HotDeltaBuffer {
                 }
             }
         }
-    }
-
-    pub fn evict_up_to(&self, committed_gen: u64) {
-        self.committed_gen.store(Arc::new(committed_gen));
-        let evicted: Vec<MemoryId> = self
-            .docs
-            .iter()
-            .filter(|entry| entry.value().generation <= committed_gen)
-            .map(|entry| *entry.key())
-            .collect();
-        self.evict_ids(&evicted);
     }
 
     #[must_use]

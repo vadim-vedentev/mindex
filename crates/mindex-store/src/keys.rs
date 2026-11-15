@@ -10,7 +10,7 @@ pub const PREFIX_REF: u8 = 0x05;
 pub const PREFIX_NS: u8 = 0x06;
 pub const PREFIX_DATE: u8 = 0x07;
 pub const PREFIX_TAG: u8 = 0x08;
-pub const PREFIX_DEDUP: u8 = 0x09;
+// Prefix `0x09` is intentionally reserved/retired (exact dedup lives in HotGraphCache).
 pub const PREFIX_META: u8 = 0x0A;
 pub const PREFIX_FTS_PENDING: u8 = 0x0C;
 
@@ -206,17 +206,6 @@ pub fn tag_prefix(tag: &str) -> Vec<u8> {
     buf.push(PREFIX_TAG);
     buf.extend_from_slice(tag.as_bytes());
     buf.push(0x00);
-    buf
-}
-
-#[must_use]
-pub fn dedup_key(ns: &Namespace, content_hash: u64, mem_id: MemoryId) -> Vec<u8> {
-    let ns_hash = xxh3_64(ns.as_str().as_bytes());
-    let mut buf = Vec::with_capacity(1 + 8 + 8 + 16);
-    buf.push(PREFIX_DEDUP);
-    buf.extend_from_slice(&ns_hash.to_be_bytes());
-    buf.extend_from_slice(&content_hash.to_be_bytes());
-    buf.extend_from_slice(&mem_id.to_bytes());
     buf
 }
 

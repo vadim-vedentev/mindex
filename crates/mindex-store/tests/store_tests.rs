@@ -691,3 +691,278 @@ async fn scan_by_namespace_starvation_free_and_many_subnamespaces() -> Result<()
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scan_by_reference_falls_back_to_disk_beyond_128_peers() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?;
+    let src = CaptureSource {
+        agent: None,
+        session_id: None,
+        mode: CaptureMode::Explicit,
+    };
+
+    let mut all_ids = Vec::with_capacity(135);
+    for chunk_start in (0..135).step_by(32) {
+        let chunk_end = (chunk_start + 32).min(135);
+        let drafts = (chunk_start..chunk_end)
+            .map(|i| MemoryDraft {
+                summary: Some(format!("Shared ref item {i}")),
+                body: Some(format!("Detailed body {i}")),
+                namespace: "refs/overflow".to_owned(),
+                kind: MemoryKind::Observation,
+                tags: vec![],
+                references: vec![RefTarget::FileSpan {
+                    path: "src/shared_hot.rs".to_owned(),
+                    line_start: Some(i as u32 + 1),
+                    line_end: None,
+                }],
+                source: src.clone(),
+                relations: vec![],
+            })
+            .collect();
+        for out in store.remember_batch(drafts).await? {
+            all_ids.push(out.item.id);
+        }
+    }
+
+    let full =
+        store.scan_by_reference(Some(RefTarget::KIND_FILE_SPAN), "src/shared_hot.rs", 200)?;
+    assert_eq!(full.len(), 135);
+    let expected_rev: Vec<MemoryId> = all_ids.iter().copied().rev().collect();
+    assert_eq!(full, expected_rev);
+
+    let top5 = store.scan_by_reference(Some(RefTarget::KIND_FILE_SPAN), "src/shared_hot.rs", 5)?;
+    assert_eq!(top5, expected_rev[..5]);
+
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tantivy_date_range_query_after_flush() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?;
+    let src = CaptureSource {
+        agent: None,
+        session_id: None,
+        mode: CaptureMode::Explicit,
+    };
+
+    let mut created = Vec::new();
+    for i in 0..3 {
+        if i > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let out = store
+            .remember(MemoryDraft {
+                summary: Some(format!("rangeprobe doc {i}")),
+                body: Some("Check FastFieldRangeWeight on created_at_ms".to_owned()),
+                namespace: "search/date".to_owned(),
+                kind: MemoryKind::Fact,
+                tags: vec!["date".to_owned()],
+                references: vec![],
+                source: src.clone(),
+                relations: vec![],
+            })
+            .await?;
+        created.push(out.item);
+    }
+
+    store.flush().await?;
+
+    let mid_ts = created[1].created_at_ms;
+    assert!(created[0].created_at_ms < mid_ts && mid_ts < created[2].created_at_ms);
+
+    let mid_only = store.search_lexical(
+        "rangeprobe",
+        None,
+        true,
+        None,
+        None,
+        Some(mid_ts),
+        Some(mid_ts),
+        10,
+    )?;
+    let mid_ids: Vec<MemoryId> = mid_only.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(mid_ids, vec![created[1].id]);
+
+    let since_mid =
+        store.search_lexical("rangeprobe", None, true, None, None, Some(mid_ts), None, 10)?;
+    let since_ids: std::collections::HashSet<MemoryId> =
+        since_mid.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(since_ids.len(), 2);
+    assert!(since_ids.contains(&created[1].id));
+    assert!(since_ids.contains(&created[2].id));
+
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebuilds_fts_automatically_on_tantivy_schema_mismatch() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?;
+    let outcome = store
+        .remember(MemoryDraft {
+            summary: Some("Schema mismatch recovery canary".to_owned()),
+            body: Some("unique_schema_drift_canary_symbol should survive rebuild".to_owned()),
+            namespace: "recovery/fts".to_owned(),
+            kind: MemoryKind::Fact,
+            tags: vec![],
+            references: vec![],
+            source: CaptureSource {
+                agent: None,
+                session_id: None,
+                mode: CaptureMode::Explicit,
+            },
+            relations: vec![],
+        })
+        .await?;
+    store.close().await?;
+
+    let fts_dir = dir.path().join("fts");
+    std::fs::remove_dir_all(&fts_dir)?;
+    std::fs::create_dir_all(&fts_dir)?;
+    let mut bad_schema = tantivy::schema::Schema::builder();
+    let legacy_field = bad_schema.add_text_field("legacy_only", tantivy::schema::TEXT);
+    let bad_index = tantivy::Index::create_in_dir(&fts_dir, bad_schema.build())?;
+    let mut writer: tantivy::IndexWriter<tantivy::TantivyDocument> =
+        bad_index.writer_with_num_threads(1, 15_000_000)?;
+    let mut doc = tantivy::TantivyDocument::new();
+    doc.add_text(legacy_field, "obsolete schema");
+    writer.add_document(doc)?;
+    writer.commit()?;
+    drop(writer);
+    drop(bad_index);
+
+    let reopened = MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?;
+    let hits = reopened.search_lexical(
+        "unique_schema_drift_canary_symbol",
+        None,
+        true,
+        None,
+        None,
+        None,
+        None,
+        10,
+    )?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, outcome.item.id);
+
+    reopened.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scrub_reports_secrets_invalid_payloads_and_dangling_edges() -> Result<(), Box<dyn Error>> {
+    use mindex_core::EdgeAssertion;
+    use mindex_store::Durability;
+    use mindex_store::codec::encode_edge;
+    use mindex_store::keys::edge_key;
+
+    let dir = TempDir::new()?;
+    let store = MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?;
+    let valid = store
+        .remember(MemoryDraft {
+            summary: Some("Valid anchor record".to_owned()),
+            body: None,
+            namespace: "audit/scrub".to_owned(),
+            kind: MemoryKind::Fact,
+            tags: vec![],
+            references: vec![],
+            source: CaptureSource {
+                agent: None,
+                session_id: None,
+                mode: CaptureMode::Explicit,
+            },
+            relations: vec![],
+        })
+        .await?;
+    store.close().await?;
+
+    let kv_dir = dir.path().join("kv");
+    let backend = SurrealKvBackend::open(&kv_dir).await?;
+    let bad_item_id = MemoryId::new();
+    let bad_item = MemoryItem {
+        id: bad_item_id,
+        created_at_ms: bad_item_id.timestamp_ms(),
+        namespace: Namespace::parse("audit/scrub")?,
+        kind: MemoryKind::Pitfall,
+        summary: "Leaked key sk_live_0123456789abcdef012345".to_owned(),
+        body: "x".repeat(9000),
+        tags: vec![],
+        references: vec![],
+        source: CaptureSource::default(),
+        content_hash: 1,
+        simhash: 1,
+    };
+    let missing_id = MemoryId::new();
+    let dangling_edge_id = MemoryId::new();
+    let dangling_edge = EdgeAssertion {
+        id: dangling_edge_id,
+        from: missing_id,
+        to: valid.item.id,
+        kind: EdgeKind::RelatesTo,
+        created_at_ms: dangling_edge_id.timestamp_ms(),
+        session_id: None,
+        rationale: Some("ghp_0123456789abcdefghij012345".to_owned()),
+    };
+    let self_edge_id = MemoryId::new();
+    let self_edge = EdgeAssertion {
+        id: self_edge_id,
+        from: valid.item.id,
+        to: valid.item.id,
+        kind: EdgeKind::RelatesTo,
+        created_at_ms: self_edge_id.timestamp_ms(),
+        session_id: None,
+        rationale: None,
+    };
+
+    let mut tx = backend.begin_write(Durability::Eventual)?;
+    tx.set(&mem_key(bad_item_id), &encode_item(&bad_item)?)?;
+    tx.set(&edge_key(dangling_edge_id), &encode_edge(&dangling_edge)?)?;
+    tx.set(&edge_key(self_edge_id), &encode_edge(&self_edge)?)?;
+    tx.commit().await?;
+    backend.close().await?;
+
+    let reopened = MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?;
+    let report = reopened.scrub()?;
+    assert_eq!(report.scanned_items, 2);
+    assert_eq!(report.scanned_edges, 2);
+    assert_eq!(report.findings.len(), 3);
+
+    let item_finding = report
+        .findings
+        .iter()
+        .find(|f| f.id == bad_item_id)
+        .ok_or("missing bad_item finding")?;
+    assert_eq!(item_finding.record_type, "memory");
+    assert!(item_finding.rules.iter().any(|r| r == "stripe_key"));
+    assert!(
+        item_finding
+            .rules
+            .iter()
+            .any(|r| r.starts_with("invalid_payload:"))
+    );
+
+    let dangling_finding = report
+        .findings
+        .iter()
+        .find(|f| f.id == dangling_edge_id)
+        .ok_or("missing dangling_edge finding")?;
+    assert_eq!(dangling_finding.record_type, "edge");
+    assert!(dangling_finding.rules.iter().any(|r| r == "github_pat"));
+    assert!(dangling_finding.rules.iter().any(|r| r == "dangling_from"));
+
+    let self_finding = report
+        .findings
+        .iter()
+        .find(|f| f.id == self_edge_id)
+        .ok_or("missing self_edge finding")?;
+    assert_eq!(self_finding.record_type, "edge");
+    assert!(self_finding.rules.iter().any(|r| r == "self_relation"));
+
+    reopened.close().await?;
+    Ok(())
+}

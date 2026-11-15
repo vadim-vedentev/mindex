@@ -119,7 +119,6 @@ struct Fields {
 }
 
 struct PendingEntry {
-    generation: u64,
     item: Arc<MemoryItem>,
     idempotent: bool,
 }
@@ -195,18 +194,9 @@ impl FtsIndex {
         self.needs_rebuild
     }
 
-    pub async fn enqueue(
-        &self,
-        generation: u64,
-        item: Arc<MemoryItem>,
-        idempotent: bool,
-    ) -> Result<(), StoreError> {
+    pub async fn enqueue(&self, item: Arc<MemoryItem>, idempotent: bool) -> Result<(), StoreError> {
         self.tx
-            .send(BatchMsg::Index(PendingEntry {
-                generation,
-                item,
-                idempotent,
-            }))
+            .send(BatchMsg::Index(PendingEntry { item, idempotent }))
             .await
             .map_err(|_| StoreError::IndexerClosed)
     }
@@ -713,7 +703,6 @@ async fn exec_commit_batch(
     commit_hook: &CommitHook,
 ) -> (Result<IndexWriter, StoreError>, Result<(), StoreError>) {
     let committed_ids: Vec<MemoryId> = batch.iter().map(|e| e.item.id).collect();
-    let max_gen = batch.iter().map(|e| e.generation).max().unwrap_or(0);
     let max_id = committed_ids.iter().copied().max();
     let count = batch.len();
 
@@ -741,7 +730,7 @@ async fn exec_commit_batch(
 
     match res {
         Ok((w, Ok(()))) => {
-            hot_delta.evict_up_to(max_gen);
+            hot_delta.evict_ids(&committed_ids);
             if !committed_ids.is_empty()
                 && let Err(e) = commit_hook(committed_ids).await
             {
