@@ -688,3 +688,285 @@ async fn mcp_v2_2026_streamable_http_discover_tasks_and_mrtr() -> Result<()> {
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_v2_path_containment_cursor_scrub_and_link_validation() -> Result<()> {
+    let dir = tempdir()?;
+    let data_dir = dir.path().join("store");
+    std::fs::create_dir_all(&data_dir)?;
+    let outside_dir = dir.path().join("outside");
+    std::fs::create_dir_all(&outside_dir)?;
+
+    let store = Arc::new(MemoryStore::open(StoreConfig::new(data_dir.clone())).await?);
+    let query = Arc::new(QueryEngine::new(Arc::clone(&store)));
+    let server = MindexServer::new(Arc::clone(&store), Arc::clone(&query));
+    assert!(!server.allow_external_paths());
+
+    let ct = CancellationToken::new();
+    let router = build_http_router(server, ct.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let ct_srv = ct.clone();
+    let http_task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(ct_srv.cancelled_owned())
+            .await
+    });
+
+    // 1. Store 5 distinct explicit memories.
+    let items: Vec<Value> = (0..5)
+        .map(|i| {
+            json!({
+                "namespace": "http/sec",
+                "kind": "fact",
+                "summary": format!("HTTP test memory entry number {i}"),
+                "body": format!("Detailed body payload {i}")
+            })
+        })
+        .collect();
+    let (_, rem) = post_mcp_http(
+        addr,
+        "tools/call",
+        Some("memory_remember"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "memory_remember",
+                "arguments": {
+                    "capture_mode": "explicit",
+                    "items": items
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(rem["result"]["isError"], false);
+    let stored = rem["result"]["structuredContent"]["stored"]
+        .as_array()
+        .ok_or_else(|| anyhow!("missing stored"))?;
+    assert_eq!(stored.len(), 5);
+    let id0 = stored[0]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing id0"))?;
+
+    // 2. Validate handle_link rejects invalid inputs BEFORE triggering MRTR elicitation!
+    let (_, self_link) = post_mcp_http(
+        addr,
+        "tools/call",
+        Some("memory_link"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "memory_link",
+                "arguments": {
+                    "from_id": id0,
+                    "to_id": id0,
+                    "kind": "relates_to",
+                    "require_confirmation": true
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_ne!(self_link["result"]["resultType"], "input_required");
+    assert_eq!(self_link["result"]["isError"], true);
+    assert_eq!(
+        self_link["result"]["structuredContent"]["error"],
+        "self_link"
+    );
+
+    let (_, missing_src) = post_mcp_http(
+        addr,
+        "tools/call",
+        Some("memory_link"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "memory_link",
+                "arguments": {
+                    "to_id": id0,
+                    "kind": "corroborates",
+                    "require_confirmation": true
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(missing_src["result"]["isError"], true);
+    assert_eq!(
+        missing_src["result"]["structuredContent"]["error"],
+        "missing_source"
+    );
+
+    // 3. Cursor pagination across all 5 memories via memory_query (2 + 2 + 1).
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+    for page in 0..3 {
+        let mut args = json!({
+            "namespace": "http/sec",
+            "limit": 2,
+            "associate_depth": 0,
+            "detail": "cards"
+        });
+        if let Some(ref c) = cursor {
+            args["cursor"] = json!(c);
+        }
+        let (_, q_res) = post_mcp_http(
+            addr,
+            "tools/call",
+            Some("memory_query"),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10 + page,
+                "method": "tools/call",
+                "params": {
+                    "_meta": meta_2026(false),
+                    "name": "memory_query",
+                    "arguments": args
+                }
+            }),
+        )
+        .await?;
+        let sc = &q_res["result"]["structuredContent"];
+        let hits = sc["hits"]
+            .as_array()
+            .ok_or_else(|| anyhow!("missing hits"))?;
+        for h in hits {
+            if let Some(id) = h["card"]["id"].as_str() {
+                seen_ids.insert(id.to_owned());
+            }
+        }
+        cursor = sc["next_cursor"].as_str().map(ToOwned::to_owned);
+        if page < 2 {
+            assert!(cursor.is_some(), "expected next_cursor on page {page}");
+        } else {
+            assert!(cursor.is_none(), "expected no next_cursor on last page");
+        }
+    }
+    assert_eq!(seen_ids.len(), 5);
+
+    // Invalid cursor yields JSON-RPC error (-32602).
+    let (_, bad_cursor) = post_mcp_http(
+        addr,
+        "tools/call",
+        Some("memory_query"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "memory_query",
+                "arguments": { "cursor": "invalid" }
+            }
+        }),
+    )
+    .await?;
+    assert!(bad_cursor["error"].is_object());
+
+    // 4. Scrub audit returns clean report.
+    let (_, scrub_res) = post_mcp_http(
+        addr,
+        "tools/call",
+        Some("memory_maintain"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "memory_maintain",
+                "arguments": { "action": "scrub" }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(scrub_res["result"]["isError"], false);
+    assert_eq!(scrub_res["result"]["structuredContent"]["action"], "scrub");
+    assert_eq!(scrub_res["result"]["structuredContent"]["clean"], true);
+    assert!(
+        scrub_res["result"]["structuredContent"]["scanned_items"]
+            .as_u64()
+            .is_some_and(|n| n >= 5)
+    );
+
+    // 5. HTTP path containment rejects paths escaping data_dir and permits contained paths.
+    let outside_abs = outside_dir.join("escape.jsonl");
+    for bad_path in [
+        outside_abs.display().to_string(),
+        "../escape.jsonl".to_owned(),
+    ] {
+        let (_, denied) = post_mcp_http(
+            addr,
+            "tools/call",
+            Some("memory_maintain"),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "_meta": meta_2026(false),
+                    "name": "memory_maintain",
+                    "arguments": { "action": "export_jsonl", "path": bad_path }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(
+            denied["result"]["structuredContent"]["error"],
+            "path_outside_data_dir"
+        );
+    }
+
+    let (_, allowed_export) = post_mcp_http(
+        addr,
+        "tools/call",
+        Some("memory_maintain"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "memory_maintain",
+                "arguments": { "action": "export_jsonl", "path": "snapshot.jsonl" }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(allowed_export["result"]["isError"], false);
+    assert!(data_dir.join("snapshot.jsonl").is_file());
+
+    let (_, allowed_import) = post_mcp_http(
+        addr,
+        "tools/call",
+        Some("memory_maintain"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "memory_maintain",
+                "arguments": { "action": "import_jsonl", "path": "snapshot.jsonl" }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(allowed_import["result"]["isError"], false);
+
+    ct.cancel();
+    http_task.await??;
+    store.close().await?;
+    Ok(())
+}

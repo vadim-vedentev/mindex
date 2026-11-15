@@ -31,6 +31,7 @@ pub struct MindexServer {
     store: Arc<MemoryStore>,
     query: Arc<QueryEngine>,
     tasks: TaskManager,
+    allow_external_paths: bool,
 }
 
 impl MindexServer {
@@ -39,7 +40,19 @@ impl MindexServer {
             store,
             query,
             tasks: TaskManager::new(),
+            allow_external_paths: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_allow_external_paths(mut self, allow: bool) -> Self {
+        self.allow_external_paths = allow;
+        self
+    }
+
+    #[must_use]
+    pub fn allow_external_paths(&self) -> bool {
+        self.allow_external_paths
     }
 
     #[must_use]
@@ -121,6 +134,7 @@ impl ServerHandler for MindexServer {
             &self.query,
             &self.tasks,
             client_supports_tasks,
+            self.allow_external_paths,
             request,
         )
         .await
@@ -131,7 +145,12 @@ impl ServerHandler for MindexServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let items = resources::list_static_resources(&self.store)?;
+        let store = Arc::clone(&self.store);
+        let items = tokio::task::spawn_blocking(move || resources::list_static_resources(&store))
+            .await
+            .map_err(|e| {
+                McpError::internal_error(format!("list_resources task failed: {e}"), None)
+            })??;
         Ok(ListResourcesResult::with_all_items(items)
             .with_ttl_ms(5_000)
             .with_cache_scope(CacheScope::Private))
@@ -154,7 +173,16 @@ impl ServerHandler for MindexServer {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        resources::read_resource_uri(&self.store, &self.query, &request.uri).map(Into::into)
+        let store = Arc::clone(&self.store);
+        let query = Arc::clone(&self.query);
+        let uri = request.uri;
+        let res =
+            tokio::task::spawn_blocking(move || resources::read_resource_uri(&store, &query, &uri))
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(format!("read_resource task failed: {e}"), None)
+                })??;
+        Ok(res.into())
     }
 
     async fn list_prompts(

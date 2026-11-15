@@ -20,8 +20,8 @@ chrono.workspace = true
 clap.workspace = true
 dirs.workspace = true
 futures.workspace = true
-mindex-core.workspace = true
-mindex-query.workspace = true
+mindex-core = { workspace = true, features = ["schemars"] }
+mindex-query = { workspace = true, features = ["schemars"] }
 mindex-store.workspace = true
 rmcp.workspace = true
 serde.workspace = true

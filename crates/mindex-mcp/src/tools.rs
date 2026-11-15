@@ -1,10 +1,11 @@
 use chrono::Utc;
 use mindex_core::{
-    CaptureMode, CaptureSource, EdgeKind, GitObjKind, MAX_REFERENCES, MemoryDraft, MemoryId,
-    MemoryKind, Namespace, RefTarget, RelationDraft, scan_secrets,
+    CaptureMode, CaptureSource, EdgeKind, MemoryDraft, MemoryId, MemoryKind, Namespace, RefTarget,
+    RelationDraft,
 };
 use mindex_query::{
-    ContextRequest, DetailLevel, MemoryQuery, QueryEngine, RefQuery, StatusFilter, parse_date_bound,
+    ContextRequest, DetailLevel, MemoryQuery, QueryEngine, QueryError, RefQuery, StatusFilter,
+    parse_date_bound,
 };
 use mindex_store::MemoryStore;
 use rmcp::{
@@ -20,7 +21,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -41,198 +42,11 @@ impl<T> OneOrMany<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryKindInput {
-    Fact,
-    Decision,
-    Procedure,
-    Pitfall,
-    Observation,
-    Task,
-    SessionDigest,
-}
-
-impl From<MemoryKindInput> for MemoryKind {
-    fn from(k: MemoryKindInput) -> Self {
-        match k {
-            MemoryKindInput::Fact => Self::Fact,
-            MemoryKindInput::Decision => Self::Decision,
-            MemoryKindInput::Procedure => Self::Procedure,
-            MemoryKindInput::Pitfall => Self::Pitfall,
-            MemoryKindInput::Observation => Self::Observation,
-            MemoryKindInput::Task => Self::Task,
-            MemoryKindInput::SessionDigest => Self::SessionDigest,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum EdgeKindInput {
-    Supersedes,
-    Retracts,
-    Resolves,
-    Refines,
-    Merges,
-    SplitsFrom,
-    Corroborates,
-    Contradicts,
-    Scopes,
-    DependsOn,
-    CausedBy,
-    LeadsTo,
-    RelatesTo,
-}
-
-impl From<EdgeKindInput> for EdgeKind {
-    fn from(k: EdgeKindInput) -> Self {
-        match k {
-            EdgeKindInput::Supersedes => Self::Supersedes,
-            EdgeKindInput::Retracts => Self::Retracts,
-            EdgeKindInput::Resolves => Self::Resolves,
-            EdgeKindInput::Refines => Self::Refines,
-            EdgeKindInput::Merges => Self::Merges,
-            EdgeKindInput::SplitsFrom => Self::SplitsFrom,
-            EdgeKindInput::Corroborates => Self::Corroborates,
-            EdgeKindInput::Contradicts => Self::Contradicts,
-            EdgeKindInput::Scopes => Self::Scopes,
-            EdgeKindInput::DependsOn => Self::DependsOn,
-            EdgeKindInput::CausedBy => Self::CausedBy,
-            EdgeKindInput::LeadsTo => Self::LeadsTo,
-            EdgeKindInput::RelatesTo => Self::RelatesTo,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum GitObjKindInput {
-    Commit,
-    Tree,
-    Blob,
-    Tag,
-    Branch,
-    Diff,
-}
-
-impl From<GitObjKindInput> for GitObjKind {
-    fn from(k: GitObjKindInput) -> Self {
-        match k {
-            GitObjKindInput::Commit => Self::Commit,
-            GitObjKindInput::Tree => Self::Tree,
-            GitObjKindInput::Blob => Self::Blob,
-            GitObjKindInput::Tag => Self::Tag,
-            GitObjKindInput::Branch => Self::Branch,
-            GitObjKindInput::Diff => Self::Diff,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, Default)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum CaptureModeInput {
-    #[default]
-    Auto,
-    Explicit,
-}
-
-impl From<CaptureModeInput> for CaptureMode {
-    fn from(m: CaptureModeInput) -> Self {
-        match m {
-            CaptureModeInput::Auto => Self::Auto,
-            CaptureModeInput::Explicit => Self::Explicit,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RefTargetInput {
-    Memory {
-        id: String,
-    },
-    GitObject {
-        #[serde(default)]
-        repo: Option<String>,
-        kind: GitObjKindInput,
-        oid: String,
-        #[serde(default)]
-        path: Option<String>,
-    },
-    Session {
-        #[serde(default)]
-        agent: Option<String>,
-        session_id: String,
-        #[serde(default)]
-        step: Option<u64>,
-    },
-    FileSpan {
-        path: String,
-        #[serde(default)]
-        line_start: Option<u32>,
-        #[serde(default)]
-        line_end: Option<u32>,
-    },
-    Uri {
-        scheme: String,
-        value: String,
-    },
-}
-
-impl TryFrom<RefTargetInput> for RefTarget {
-    type Error = McpError;
-
-    fn try_from(input: RefTargetInput) -> Result<Self, Self::Error> {
-        match input {
-            RefTargetInput::Memory { id } => {
-                let parsed = parse_memory_id(&id)?;
-                Ok(Self::Memory { id: parsed })
-            }
-            RefTargetInput::GitObject {
-                repo,
-                kind,
-                oid,
-                path,
-            } => Ok(Self::GitObject {
-                repo,
-                kind: kind.into(),
-                oid,
-                path,
-            }),
-            RefTargetInput::Session {
-                agent,
-                session_id,
-                step,
-            } => Ok(Self::Session {
-                agent,
-                session_id,
-                step,
-            }),
-            RefTargetInput::FileSpan {
-                path,
-                line_start,
-                line_end,
-            } => Ok(Self::FileSpan {
-                path,
-                line_start,
-                line_end,
-            }),
-            RefTargetInput::Uri { scheme, value } => Ok(Self::Uri { scheme, value }),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct RelationInput {
     pub target_id: String,
-    pub kind: EdgeKindInput,
+    pub kind: EdgeKind,
     #[serde(default)]
     pub rationale: Option<String>,
 }
@@ -247,11 +61,11 @@ pub struct RememberItemInput {
     #[serde(default)]
     pub namespace: Option<String>,
     #[serde(default)]
-    pub kind: Option<MemoryKindInput>,
+    pub kind: Option<MemoryKind>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
-    pub references: Vec<RefTargetInput>,
+    pub references: Vec<RefTarget>,
     #[serde(default)]
     pub relations: Vec<RelationInput>,
 }
@@ -261,7 +75,7 @@ pub struct RememberItemInput {
 pub struct RememberArgs {
     pub items: OneOrMany<RememberItemInput>,
     #[serde(default)]
-    pub capture_mode: Option<CaptureModeInput>,
+    pub capture_mode: Option<CaptureMode>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -315,48 +129,6 @@ pub struct RefFilterInput {
     pub value: String,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, Default)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum StatusFilterInput {
-    #[default]
-    ActiveOnly,
-    IncludeInactive,
-    ContestedOnly,
-    TasksOpen,
-}
-
-impl From<StatusFilterInput> for StatusFilter {
-    fn from(s: StatusFilterInput) -> Self {
-        match s {
-            StatusFilterInput::ActiveOnly => Self::ActiveOnly,
-            StatusFilterInput::IncludeInactive => Self::IncludeInactive,
-            StatusFilterInput::ContestedOnly => Self::ContestedOnly,
-            StatusFilterInput::TasksOpen => Self::TasksOpen,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, Default)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub enum DetailLevelInput {
-    #[default]
-    Cards,
-    Hybrid,
-    Full,
-}
-
-impl From<DetailLevelInput> for DetailLevel {
-    fn from(d: DetailLevelInput) -> Self {
-        match d {
-            DetailLevelInput::Cards => Self::Cards,
-            DetailLevelInput::Hybrid => Self::Hybrid,
-            DetailLevelInput::Full => Self::Full,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct QueryArgs {
@@ -377,21 +149,23 @@ pub struct QueryArgs {
     #[serde(default)]
     pub as_of: Option<String>,
     #[serde(default)]
-    pub kinds: Option<Vec<MemoryKindInput>>,
+    pub kinds: Option<Vec<MemoryKind>>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
-    pub status_filter: StatusFilterInput,
+    pub status_filter: StatusFilter,
     #[serde(default = "default_associate_depth")]
     pub associate_depth: u8,
     #[serde(default = "default_true")]
     pub follow_supersedes: bool,
     #[serde(default)]
-    pub detail: DetailLevelInput,
+    pub detail: DetailLevel,
     #[serde(default = "default_limit")]
     pub limit: usize,
     #[serde(default)]
     pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -400,7 +174,7 @@ pub struct LinkArgs {
     #[serde(default)]
     pub from_id: Option<String>,
     pub to_id: String,
-    pub kind: EdgeKindInput,
+    pub kind: EdgeKind,
     #[serde(default)]
     pub rationale: Option<String>,
     #[serde(default)]
@@ -408,7 +182,7 @@ pub struct LinkArgs {
     #[serde(default)]
     pub namespace: Option<String>,
     #[serde(default)]
-    pub references: Vec<RefTargetInput>,
+    pub references: Vec<RefTarget>,
     #[serde(default)]
     pub require_confirmation: bool,
 }
@@ -614,16 +388,26 @@ pub async fn dispatch_tool(
     query: &Arc<QueryEngine>,
     tasks: &TaskManager,
     client_supports_tasks: bool,
+    allow_external_paths: bool,
     params: CallToolRequestParams,
 ) -> Result<CallToolResponse, McpError> {
     match params.name.as_ref() {
         "memory_remember" => handle_remember(store, params).await.map(Into::into),
-        "memory_get" => handle_get(query, params).map(Into::into),
-        "memory_query" => handle_query(query, params).map(Into::into),
+        "memory_get" => handle_get(query, params).await.map(Into::into),
+        "memory_query" => handle_query(query, params).await.map(Into::into),
         "memory_link" => handle_link(store, params).await,
-        "memory_context" => handle_context(query, params).map(Into::into),
-        "memory_namespaces" => handle_namespaces(store, params).map(Into::into),
-        "memory_maintain" => handle_maintain(store, tasks, client_supports_tasks, params).await,
+        "memory_context" => handle_context(query, params).await.map(Into::into),
+        "memory_namespaces" => handle_namespaces(store, params).await.map(Into::into),
+        "memory_maintain" => {
+            handle_maintain(
+                store,
+                tasks,
+                client_supports_tasks,
+                allow_external_paths,
+                params,
+            )
+            .await
+        }
         other => Err(McpError::invalid_params(
             format!("unknown tool: {other}"),
             None,
@@ -645,7 +429,7 @@ async fn handle_remember(
         })));
     }
 
-    let mode: CaptureMode = args.capture_mode.unwrap_or_default().into();
+    let mode = args.capture_mode.unwrap_or(CaptureMode::Auto);
     let top_session = extract_session_id(args.session_id.as_deref(), params.meta.as_ref());
     let top_agent = args
         .agent
@@ -654,27 +438,11 @@ async fn handle_remember(
 
     let mut drafts = Vec::with_capacity(raw_items.len());
     for item in raw_items {
-        let mut refs = Vec::with_capacity(item.references.len());
-        for r in item.references {
-            refs.push(RefTarget::try_from(r)?);
-        }
-        let has_session_ref = refs.iter().any(|r| matches!(r, RefTarget::Session { .. }));
-        if !has_session_ref
-            && refs.len() < MAX_REFERENCES
-            && let Some(sid) = &top_session
-        {
-            refs.push(RefTarget::Session {
-                agent: top_agent.clone(),
-                session_id: sid.clone(),
-                step: None,
-            });
-        }
-
         let mut relations = Vec::with_capacity(item.relations.len());
         for rel in item.relations {
             relations.push(RelationDraft {
                 target_id: parse_memory_id(&rel.target_id)?,
-                kind: rel.kind.into(),
+                kind: rel.kind,
                 rationale: rel.rationale,
             });
         }
@@ -683,9 +451,9 @@ async fn handle_remember(
             summary: item.summary,
             body: item.body,
             namespace: item.namespace.unwrap_or_else(|| "default".to_owned()),
-            kind: item.kind.map(Into::into).unwrap_or(MemoryKind::Observation),
+            kind: item.kind.unwrap_or(MemoryKind::Observation),
             tags: item.tags,
-            references: refs,
+            references: item.references,
             source: CaptureSource {
                 agent: top_agent.clone(),
                 session_id: top_session.clone(),
@@ -729,7 +497,7 @@ async fn handle_remember(
     }
 }
 
-fn handle_get(
+async fn handle_get(
     query: &Arc<QueryEngine>,
     params: CallToolRequestParams,
 ) -> Result<CallToolResult, McpError> {
@@ -755,16 +523,25 @@ fn handle_get(
         None => None,
     };
 
-    let details = query
-        .get_memories(
+    let include_relations = args.include_relations;
+    let include_history = args.include_history;
+    let follow_supersedes = args.follow_supersedes;
+    let neighbor_depth = args.neighbor_depth.unwrap_or(0).min(2);
+    let q_engine = Arc::clone(query);
+
+    let details = tokio::task::spawn_blocking(move || {
+        q_engine.get_memories(
             &ids,
-            args.include_relations,
-            args.include_history,
-            args.follow_supersedes,
+            include_relations,
+            include_history,
+            follow_supersedes,
             as_of_ms,
-            args.neighbor_depth.unwrap_or(0).min(2),
+            neighbor_depth,
         )
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    })
+    .await
+    .map_err(|e| McpError::internal_error(format!("memory_get task failed: {e}"), None))?
+    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
     if details.is_empty() {
         return Ok(CallToolResult::structured_error(json!({
@@ -779,7 +556,7 @@ fn handle_get(
     })))
 }
 
-fn handle_query(
+async fn handle_query(
     query: &Arc<QueryEngine>,
     params: CallToolRequestParams,
 ) -> Result<CallToolResult, McpError> {
@@ -828,22 +605,26 @@ fn handle_query(
         }),
         date_from_ms,
         date_to_ms,
-        kinds: args
-            .kinds
-            .map(|ks| ks.into_iter().map(Into::into).collect()),
+        kinds: args.kinds,
         tags: args.tags,
-        status_filter: args.status_filter.into(),
+        status_filter: args.status_filter,
         associate_depth: args.associate_depth.min(3),
         follow_supersedes: args.follow_supersedes,
         as_of_ms,
-        detail: args.detail.into(),
+        detail: args.detail,
         limit: args.limit.clamp(1, 50),
         max_tokens: args.max_tokens.or(Some(2000)),
+        cursor: args.cursor,
     };
 
-    let result = query
-        .query(q)
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    let q_engine = Arc::clone(query);
+    let result = tokio::task::spawn_blocking(move || q_engine.query(q))
+        .await
+        .map_err(|e| McpError::internal_error(format!("memory_query task failed: {e}"), None))?
+        .map_err(|err| match err {
+            QueryError::InvalidCursor(_) => McpError::invalid_params(err.to_string(), None),
+            other => McpError::internal_error(other.to_string(), None),
+        })?;
     let val =
         serde_json::to_value(result).map_err(|e| McpError::internal_error(e.to_string(), None))?;
     Ok(CallToolResult::structured(val).with_meta(Some(cache_meta(0, "private"))))
@@ -873,19 +654,56 @@ async fn handle_link(
 ) -> Result<CallToolResponse, McpError> {
     let args: LinkArgs = decode_args(&params)?;
     let to_id = parse_memory_id(&args.to_id)?;
-    let edge_kind: EdgeKind = args.kind.into();
+    let edge_kind = args.kind;
     let session_id = extract_session_id(args.session_id.as_deref(), params.meta.as_ref());
 
-    let Some((_target_item, target_state)) = store
-        .get(to_id)
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?
-    else {
+    // Validate source arguments BEFORE existence checks or MRTR elicitation.
+    let parsed_from = args.from_id.as_deref().map(parse_memory_id).transpose()?;
+    if parsed_from == Some(to_id) {
+        return Ok(CallToolResult::structured_error(json!({
+            "error": "self_link",
+            "message": "from_id and to_id cannot refer to the same memory",
+        }))
+        .into());
+    }
+    let validated_inline_anchor = if parsed_from.is_none() {
+        let Some(rationale) = args
+            .rationale
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(CallToolResult::structured_error(json!({
+                "error": "missing_source",
+                "message": "provide either from_id or rationale to anchor an inline assertion",
+            }))
+            .into());
+        };
+        let ns = args.namespace.as_deref().unwrap_or("default");
+        let parsed_ns =
+            Namespace::parse(ns).map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        Some((rationale.to_owned(), parsed_ns.as_str().to_owned()))
+    } else {
+        None
+    };
+
+    if store.node_meta(to_id).is_none() {
         return Ok(CallToolResult::structured_error(json!({
             "error": "memory_not_found",
             "message": format!("target memory {to_id} does not exist"),
         }))
         .into());
-    };
+    }
+    if let Some(fid) = parsed_from
+        && store.node_meta(fid).is_none()
+    {
+        return Ok(CallToolResult::structured_error(json!({
+            "error": "memory_not_found",
+            "message": format!("source memory {fid} does not exist"),
+        }))
+        .into());
+    }
+    let target_state = store.effective_state(to_id, None);
 
     if args.require_confirmation && !confirm_mrtr_satisfied(params.input_responses.as_ref()) {
         let mut requests = BTreeMap::new();
@@ -908,32 +726,22 @@ async fn handle_link(
         ));
     }
 
-    let from_id = match args.from_id.as_deref() {
-        Some(raw) => parse_memory_id(raw)?,
+    let from_id = match parsed_from {
+        Some(fid) => fid,
         None => {
-            let Some(rationale) = args
-                .rationale
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Ok(CallToolResult::structured_error(json!({
-                    "error": "missing_source",
-                    "message": "provide either from_id or rationale to anchor an inline assertion",
-                }))
-                .into());
+            let Some((rationale_owned, ns_owned)) = validated_inline_anchor else {
+                return Err(McpError::internal_error(
+                    "inline anchor validation missing".to_owned(),
+                    None,
+                ));
             };
-            let mut refs = Vec::with_capacity(args.references.len());
-            for r in args.references {
-                refs.push(RefTarget::try_from(r)?);
-            }
             let draft = MemoryDraft {
                 summary: None,
-                body: Some(rationale.to_owned()),
-                namespace: args.namespace.unwrap_or_else(|| "default".to_owned()),
+                body: Some(rationale_owned),
+                namespace: ns_owned,
                 kind: MemoryKind::Observation,
                 tags: Vec::new(),
-                references: refs,
+                references: args.references,
                 source: CaptureSource {
                     agent: None,
                     session_id: session_id.clone(),
@@ -975,7 +783,7 @@ async fn handle_link(
     }
 }
 
-fn handle_context(
+async fn handle_context(
     query: &Arc<QueryEngine>,
     params: CallToolRequestParams,
 ) -> Result<CallToolResult, McpError> {
@@ -988,15 +796,18 @@ fn handle_context(
     };
     let session_id = extract_session_id(args.session_id.as_deref(), params.meta.as_ref());
 
-    let res = query
-        .context_bundle(ContextRequest {
-            namespace,
-            session_id,
-            git_branch: args.git_branch,
-            active_files: args.active_files,
-            task_hint: args.task_hint,
-            max_tokens: args.max_tokens.unwrap_or(1800),
-        })
+    let req = ContextRequest {
+        namespace,
+        session_id,
+        git_branch: args.git_branch,
+        active_files: args.active_files,
+        task_hint: args.task_hint,
+        max_tokens: args.max_tokens.unwrap_or(1800),
+    };
+    let q_engine = Arc::clone(query);
+    let res = tokio::task::spawn_blocking(move || q_engine.context_bundle(req))
+        .await
+        .map_err(|e| McpError::internal_error(format!("memory_context task failed: {e}"), None))?
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
     let val =
@@ -1004,7 +815,7 @@ fn handle_context(
     Ok(CallToolResult::structured(val).with_meta(Some(cache_meta(0, "private"))))
 }
 
-fn handle_namespaces(
+async fn handle_namespaces(
     store: &Arc<MemoryStore>,
     params: CallToolRequestParams,
 ) -> Result<CallToolResult, McpError> {
@@ -1015,7 +826,12 @@ fn handle_namespaces(
         }
         None => None,
     };
-    let list = store.namespace_stats(prefix.as_ref());
+    let s = Arc::clone(store);
+    let list = tokio::task::spawn_blocking(move || s.namespace_stats(prefix.as_ref()))
+        .await
+        .map_err(|e| {
+            McpError::internal_error(format!("memory_namespaces task failed: {e}"), None)
+        })?;
     Ok(CallToolResult::structured(json!({
         "namespaces": list,
         "count": list.len(),
@@ -1026,6 +842,7 @@ async fn handle_maintain(
     store: &Arc<MemoryStore>,
     tasks: &TaskManager,
     client_supports_tasks: bool,
+    allow_external_paths: bool,
     params: CallToolRequestParams,
 ) -> Result<CallToolResponse, McpError> {
     let args: MaintainArgs = decode_args(&params)?;
@@ -1037,7 +854,7 @@ async fn handle_maintain(
             .with_status_message(format!("running mindex maintenance: {action:?}"));
         let task = tasks.spawn(options, move |_ctx| {
             Box::pin(async move {
-                run_maintain_action(&store_bg, action, path.as_deref())
+                run_maintain_action(&store_bg, action, path.as_deref(), allow_external_paths)
                     .await
                     .map_err(TaskExit::Error)
             })
@@ -1045,14 +862,111 @@ async fn handle_maintain(
         return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
     }
 
-    let result = run_maintain_action(store, args.action, args.path.as_deref()).await?;
+    let result = run_maintain_action(
+        store,
+        args.action,
+        args.path.as_deref(),
+        allow_external_paths,
+    )
+    .await?;
     Ok(result.into())
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(last) = stack.last()
+                    && matches!(last, Component::Normal(_))
+                {
+                    stack.pop();
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    stack.iter().collect()
+}
+
+fn resolve_maintain_path(
+    store: &MemoryStore,
+    raw_path: Option<&str>,
+    allow_external_paths: bool,
+    action_label: &str,
+) -> Result<PathBuf, CallToolResult> {
+    let Some(trimmed) = raw_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(CallToolResult::structured_error(json!({
+            "error": "missing_path",
+            "message": format!("path is required for {action_label}"),
+        })));
+    };
+    if trimmed.contains('\0') {
+        return Err(CallToolResult::structured_error(json!({
+            "error": "invalid_path",
+            "message": "path cannot contain null bytes",
+        })));
+    }
+    if allow_external_paths {
+        return Ok(PathBuf::from(trimmed));
+    }
+
+    let data_dir = store.stats().data_dir;
+    let base = std::fs::canonicalize(&data_dir).map_err(|err| {
+        CallToolResult::structured_error(json!({
+            "error": "invalid_data_dir",
+            "message": format!("failed to canonicalize data_dir {data_dir}: {err}"),
+        }))
+    })?;
+
+    let raw = Path::new(trimmed);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    };
+    let normalized = normalize_lexical(&candidate);
+
+    // Walk up from `normalized` to the deepest path entry present (without following a dangling symlink).
+    let mut cur = normalized.as_path();
+    let mut tail_rev: Vec<std::ffi::OsString> = Vec::new();
+    while std::fs::symlink_metadata(cur).is_err() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail_rev.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+
+    let canon_ancestor = std::fs::canonicalize(cur).map_err(|_| {
+        CallToolResult::structured_error(json!({
+            "error": "path_outside_data_dir",
+            "message": "external file paths are disabled on this transport; path could not be verified inside data_dir",
+        }))
+    })?;
+    let mut resolved = canon_ancestor;
+    for comp in tail_rev.into_iter().rev() {
+        resolved.push(comp);
+    }
+
+    if !resolved.starts_with(&base) || resolved == base {
+        return Err(CallToolResult::structured_error(json!({
+            "error": "path_outside_data_dir",
+            "message": "external file paths are disabled on this transport; path must resolve strictly inside data_dir",
+        })));
+    }
+    Ok(resolved)
 }
 
 async fn run_maintain_action(
     store: &Arc<MemoryStore>,
     action: MaintainAction,
     path: Option<&str>,
+    allow_external_paths: bool,
 ) -> Result<CallToolResult, McpError> {
     match action {
         MaintainAction::Stats => {
@@ -1065,32 +979,18 @@ async fn run_maintain_action(
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             let stats = store.stats();
-            let recent_ids = store
-                .scan_by_date(None, None, 10_000)
+            let s = Arc::clone(store);
+            let report = tokio::task::spawn_blocking(move || s.scrub())
+                .await
+                .map_err(|e| McpError::internal_error(format!("scrub task failed: {e}"), None))?
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            let items = store
-                .get_many(&recent_ids)
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            let mut secret_flags = Vec::new();
-            let mut missing_edge_peers = Vec::new();
-            for (item, _) in &items {
-                if let Err(err) =
-                    scan_secrets(&item.summary).and_then(|()| scan_secrets(&item.body))
-                {
-                    secret_flags.push(json!({ "id": item.id, "rule": err.to_string() }));
-                }
-                for edge in store.edges_out(item.id).iter() {
-                    if !store.hot_graph().contains(edge.peer) {
-                        missing_edge_peers
-                            .push(json!({ "from": item.id, "missing_to": edge.peer }));
-                    }
-                }
-            }
             Ok(CallToolResult::structured(json!({
+                "action": "scrub",
                 "stats": stats,
-                "audited_items": items.len(),
-                "secret_flags": secret_flags,
-                "missing_edge_peers": missing_edge_peers,
+                "scanned_items": report.scanned_items,
+                "scanned_edges": report.scanned_edges,
+                "findings": report.findings,
+                "clean": report.findings.is_empty(),
                 "audited_at_ms": Utc::now().timestamp_millis().max(0),
             })))
         }
@@ -1105,35 +1005,36 @@ async fn run_maintain_action(
             })))
         }
         MaintainAction::ExportJsonl => {
-            let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) else {
-                return Ok(CallToolResult::structured_error(json!({
-                    "error": "missing_path",
-                    "message": "path is required for export_jsonl",
-                })));
-            };
-            let exported = store
-                .export_jsonl(&PathBuf::from(p))
+            let resolved =
+                match resolve_maintain_path(store, path, allow_external_paths, "export_jsonl") {
+                    Ok(p) => p,
+                    Err(err_res) => return Ok(err_res),
+                };
+            let s = Arc::clone(store);
+            let export_path = resolved.clone();
+            let exported = tokio::task::spawn_blocking(move || s.export_jsonl(&export_path))
+                .await
+                .map_err(|e| McpError::internal_error(format!("export task failed: {e}"), None))?
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             Ok(CallToolResult::structured(json!({
                 "action": "export_jsonl",
-                "path": p,
+                "path": resolved.display().to_string(),
                 "records_exported": exported,
             })))
         }
         MaintainAction::ImportJsonl => {
-            let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) else {
-                return Ok(CallToolResult::structured_error(json!({
-                    "error": "missing_path",
-                    "message": "path is required for import_jsonl",
-                })));
-            };
+            let resolved =
+                match resolve_maintain_path(store, path, allow_external_paths, "import_jsonl") {
+                    Ok(p) => p,
+                    Err(err_res) => return Ok(err_res),
+                };
             let (memories, edges) = store
-                .import_jsonl(&PathBuf::from(p))
+                .import_jsonl(&resolved)
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             Ok(CallToolResult::structured(json!({
                 "action": "import_jsonl",
-                "path": p,
+                "path": resolved.display().to_string(),
                 "memories_imported": memories,
                 "edges_imported": edges,
             })))
