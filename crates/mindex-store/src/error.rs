@@ -10,6 +10,9 @@ pub enum StoreError {
     #[error("storage engine error: {0}")]
     Kv(#[from] surrealkv::Error),
 
+    #[error("storage backend error: {0}")]
+    Backend(String),
+
     #[error("full-text index error: {0}")]
     Tantivy(#[from] tantivy::TantivyError),
 

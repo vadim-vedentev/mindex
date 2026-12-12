@@ -4,8 +4,8 @@ use mindex_core::{
     MemoryId, MemoryKind, Namespace, RefTarget, RelationDraft, SOFT_BODY_BYTES, scan_secrets,
 };
 use mindex_query::{
-    ContextRequest, DetailLevel, MemoryQuery, QueryEngine, QueryError, RefQuery, StatusFilter,
-    parse_date_bound,
+    ContextRequest, DetailLevel, MemoryQuery, QueryEngine, QueryError, RefMatchMode, RefQuery,
+    StatusFilter, parse_date_bound,
 };
 use mindex_store::MemoryStore;
 use rmcp::{
@@ -625,6 +625,7 @@ async fn handle_query(
         reference: args.reference.map(|r| RefQuery {
             kind: r.kind.map(RefKindFilter::to_kind_byte),
             value: r.value,
+            match_mode: RefMatchMode::Contains,
         }),
         date_from_ms,
         date_to_ms,

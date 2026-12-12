@@ -687,3 +687,94 @@ async fn fragmented_large_frames_failover_idempotency_and_sigkill_recovery() -> 
     assert!(st2.success());
     Ok(())
 }
+
+#[tokio::test]
+async fn in_flight_initialize_failover_and_non_request_id_frames() -> Result<()> {
+    let dir = tempdir()?;
+    let data_dir = dir.path().join("init_failover");
+    std::fs::create_dir_all(&data_dir)?;
+    let lock_path = data_dir.join("mindex.lock");
+    let sock_path = data_dir.join("mindex.sock");
+
+    // Hold lock + bind stalling mock leader socket that drops BEFORE answering `initialize`.
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.try_lock()?;
+    let listener = tokio::net::UnixListener::bind(&sock_path)?;
+
+    let (mut follower, mut stdin_f, mut reader_f) = spawn_stdio_child(&data_dir)?;
+    let (mut mock_conn, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+            .await
+            .map_err(|_| anyhow!("follower never connected to mock UDS"))??;
+
+    send_line(
+        &mut stdin_f,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": { "name": "init-race", "version": "1.0" }
+            }
+        }),
+    )
+    .await?;
+
+    // Confirm mock received `initialize`, then abruptly release lock + close mock without replying.
+    let mut mock_reader = BufReader::new(&mut mock_conn);
+    let mut first_line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut mock_reader, &mut first_line).await?;
+    let init_req: Value = serde_json::from_str(first_line.trim())?;
+    assert_eq!(init_req["method"], "initialize");
+
+    drop(mock_conn);
+    drop(listener);
+    let _ = std::fs::remove_file(&sock_path);
+    drop(lock_file);
+
+    // Follower must self-promote and replay `initialize` ONCE (no double-initialize error).
+    let init_resp = read_line(&mut reader_f).await?;
+    assert_eq!(init_resp["id"], 1);
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "mindex");
+
+    send_line(
+        &mut stdin_f,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await?;
+    send_line(
+        &mut stdin_f,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "memory_namespaces", "arguments": {} }
+        }),
+    )
+    .await?;
+    let ns_resp = read_line(&mut reader_f).await?;
+    assert_eq!(ns_resp["id"], 2);
+    assert_eq!(ns_resp["result"]["isError"], false);
+
+    // A client frame carrying `id` without `method` (e.g., stray response) must NOT leak in_flight
+    // or hang EOF shutdown.
+    send_line(
+        &mut stdin_f,
+        &json!({ "jsonrpc": "2.0", "id": 999, "result": {} }),
+    )
+    .await?;
+
+    drop(stdin_f);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), follower.wait())
+        .await
+        .map_err(|_| anyhow!("follower hung on EOF after stray response frame"))??;
+    assert!(status.success());
+    Ok(())
+}

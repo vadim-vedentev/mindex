@@ -21,6 +21,8 @@ use tokio_util::sync::CancellationToken;
 const LOCK_FILE_NAME: &str = "mindex.lock";
 const SOCK_FILE_NAME: &str = "mindex.sock";
 const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const FAILOVER_INIT_TIMEOUT: Duration = Duration::from_secs(10);
+const UDS_CLI_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Metadata recorded inside `mindex.lock` while the Leader owns `<data_dir>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,9 +184,11 @@ fn spawn_uds_listener_with_readiness(
                 }
             }
         }
-        for h in active_clients {
-            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
-        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            futures::future::join_all(active_clients),
+        )
+        .await;
     })
 }
 
@@ -225,10 +229,13 @@ pub async fn run_stdio_auto_broker(
             tracing::debug!(data_dir = %data_dir.display(), "running mindex stdio as UDS Leader");
             let running = serve_server(server, rmcp::transport::stdio()).await?;
             let serve_cancel = running.cancellation_token();
+            let wait_fut = running.waiting();
+            tokio::pin!(wait_fut);
             let wait_res = tokio::select! {
-                res = running.waiting() => res,
+                res = &mut wait_fut => res,
                 _ = external_shutdown.cancelled() => {
                     serve_cancel.cancel();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), wait_fut).await;
                     Ok(rmcp::service::QuitReason::Cancelled)
                 }
             };
@@ -241,10 +248,11 @@ pub async fn run_stdio_auto_broker(
                     _ = external_shutdown.cancelled() => {}
                 }
             }
+            // Unlink socket BEFORE draining active UDS clients so late followers stop dialing.
+            lease.unlink_socket();
             uds_shutdown.cancel();
             let _ = uds_task.await;
             drop(ready_tx);
-            lease.unlink_socket();
             store.close().await?;
             drop(lease);
             Ok(())
@@ -326,9 +334,10 @@ async fn acquire_or_connect(
         match UnixStream::connect(&sock_path).await {
             Ok(stream) => return Ok(((), BrokerConnection::Follower(stream))),
             Err(err) => {
-                let backoff_ms = 10 + u64::from(attempt.min(8)) * 5;
+                let base_ms = 10 + u64::from(attempt.min(8)) * 5;
+                let jitter_ms = u64::from(std::process::id().wrapping_add(attempt) % 13);
                 tracing::trace!(attempt, error = %err, "waiting for UDS leader socket");
-                sleep_or_cancel(Duration::from_millis(backoff_ms), &shutdown).await?;
+                sleep_or_cancel(Duration::from_millis(base_ms + jitter_ms), &shutdown).await?;
             }
         }
     }
@@ -354,11 +363,11 @@ impl PromotedLeaderGuard {
         if self.linger_secs > 0 {
             let _ = sleep_or_cancel(Duration::from_secs(self.linger_secs), &self.shutdown).await;
         }
-        let _ = self.local_server_task.await;
+        self.lease.unlink_socket();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.local_server_task).await;
         self.uds_shutdown.cancel();
         let _ = self.uds_task.await;
         drop(self.ready_tx);
-        self.lease.unlink_socket();
         self.store.close().await?;
         drop(self.lease);
         Ok(())
@@ -437,11 +446,13 @@ impl BackendPipe {
 
     async fn close(self) -> Result<()> {
         match self {
-            Self::Uds(_, mut w) => {
+            Self::Uds(r, mut w) => {
+                drop(r);
                 let _ = w.shutdown().await;
                 Ok(())
             }
-            Self::Local(_, mut w, guard) => {
+            Self::Local(r, mut w, guard) => {
+                drop(r);
                 let _ = w.shutdown().await;
                 guard.shutdown().await
             }
@@ -454,6 +465,7 @@ struct InFlightRequest {
     id: Value,
     line: String,
     idempotent: bool,
+    is_initialize: bool,
 }
 
 fn is_request_idempotent(parsed: &Value) -> bool {
@@ -549,11 +561,14 @@ async fn run_follower_proxy(
                             } else if method == Some("notifications/initialized") {
                                 saw_initialized = true;
                             }
-                            if let Some(id) = parsed.get("id").filter(|v| !v.is_null()) {
+                            if method.is_some()
+                                && let Some(id) = parsed.get("id").filter(|v| !v.is_null())
+                            {
                                 pending = Some(InFlightRequest {
                                     id: id.clone(),
                                     line: trimmed.to_owned(),
                                     idempotent: is_request_idempotent(&parsed),
+                                    is_initialize: method == Some("initialize"),
                                 });
                             }
                         }
@@ -769,7 +784,8 @@ async fn try_establish_failover_backend(
         }
     };
 
-    if let Some(params) = init_params {
+    let init_already_in_flight = in_flight.iter().any(|r| r.is_initialize);
+    if !init_already_in_flight && let Some(params) = init_params {
         let synthetic_id = "__mindex_failover_init__";
         let init_msg = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
@@ -781,12 +797,28 @@ async fn try_establish_failover_backend(
             let _ = next.close().await;
             return Err(err.into());
         }
+        let deadline = tokio::time::Instant::now() + FAILOVER_INIT_TIMEOUT;
         loop {
-            let line_opt = match next.next_line().await {
-                Ok(v) => v,
-                Err(err) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let _ = next.close().await;
+                return Err(anyhow!("timed out replaying initialize after failover"));
+            }
+            let line_opt = tokio::select! {
+                _ = shutdown.cancelled() => {
                     let _ = next.close().await;
-                    return Err(err.into());
+                    return Err(anyhow!("shutdown requested while replaying initialize"));
+                }
+                res = tokio::time::timeout(remaining, next.next_line()) => match res {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(err)) => {
+                        let _ = next.close().await;
+                        return Err(err.into());
+                    }
+                    Err(_) => {
+                        let _ = next.close().await;
+                        return Err(anyhow!("timed out replaying initialize after failover"));
+                    }
                 }
             };
             let Some(resp_line) = line_opt else {
@@ -821,38 +853,52 @@ async fn try_establish_failover_backend(
     Ok(next)
 }
 
-/// Sends a single stateless `2026-07-28` MCP tool call over a local socket/stream (`mindex inspect`, `export`, etc.).
+async fn connect_uds_with_retry(data_dir: &Path) -> Result<UnixStream> {
+    let sock_path = data_dir.join(SOCK_FILE_NAME);
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..40_u32 {
+        match UnixStream::connect(&sock_path).await {
+            Ok(s) => return Ok(s),
+            Err(err) => {
+                let base_ms = 10 + u64::from(attempt.min(8)) * 5;
+                let jitter_ms = u64::from(std::process::id().wrapping_add(attempt) % 11);
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
+            }
+        }
+    }
+    Err(last_err
+        .map(|e| anyhow!(e))
+        .unwrap_or_else(|| anyhow!("connect retry exhausted")))
+    .with_context(|| format!("failed to connect to {}", sock_path.display()))
+}
+
+/// Sends a single stateless `2026-07-28` MCP tool call over a local socket/stream (`mindex export`, etc.).
 pub async fn call_tool_over_uds(
     data_dir: &Path,
     tool_name: &str,
     arguments: Value,
 ) -> Result<Value> {
-    let sock_path = data_dir.join(SOCK_FILE_NAME);
-    let mut last_err: Option<std::io::Error> = None;
-    let stream = 'connect: {
-        for attempt in 0..40_u32 {
-            match UnixStream::connect(&sock_path).await {
-                Ok(s) => break 'connect s,
-                Err(err) => {
-                    let backoff_ms = 10 + u64::from(attempt.min(8)) * 5;
-                    last_err = Some(err);
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                }
-            }
-        }
-        return Err(last_err
-            .map(|e| anyhow!(e))
-            .unwrap_or_else(|| anyhow!("connect retry exhausted")))
-        .with_context(|| format!("failed to connect to {}", sock_path.display()));
-    };
-    call_tool_over_rw(tokio::io::split(stream), tool_name, arguments).await
+    let mut results = call_tools_over_uds(data_dir, &[(tool_name, arguments)]).await?;
+    results
+        .pop()
+        .ok_or_else(|| anyhow!("missing tool response on UDS"))
 }
 
-async fn call_tool_over_rw<R, W>(
+/// Sends a sequence of stateless `2026-07-28` MCP tool calls over one reused UDS connection
+/// with bounded per-call timeouts (`mindex inspect`).
+pub async fn call_tools_over_uds(data_dir: &Path, calls: &[(&str, Value)]) -> Result<Vec<Value>> {
+    if calls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stream = connect_uds_with_retry(data_dir).await?;
+    call_tools_over_rw(tokio::io::split(stream), calls).await
+}
+
+async fn call_tools_over_rw<R, W>(
     (read_half, mut write_half): (R, W),
-    tool_name: &str,
-    arguments: Value,
-) -> Result<Value>
+    calls: &[(&str, Value)],
+) -> Result<Vec<Value>>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -862,43 +908,63 @@ where
         LinesCodec::new_with_max_length(MAX_IPC_FRAME_BYTES),
         8192,
     );
-    let req = serde_json::to_string(&json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {
-                    "name": "mindex-cli",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            },
-            "name": tool_name,
-            "arguments": arguments,
-        }
-    }))?;
-    write_half.write_all(req.as_bytes()).await?;
-    write_half.write_all(b"\n").await?;
-    write_half.flush().await?;
+    let mut out = Vec::with_capacity(calls.len());
+    for (idx, (tool_name, arguments)) in calls.iter().enumerate() {
+        let req_id = (idx + 1) as u64;
+        let req = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "mindex-cli",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                },
+                "name": tool_name,
+                "arguments": arguments,
+            }
+        }))?;
+        write_half.write_all(req.as_bytes()).await?;
+        write_half.write_all(b"\n").await?;
+        write_half.flush().await?;
 
-    while let Some(frame) = reader.next().await {
-        let resp_line = frame.map_err(map_codec_err)?;
-        let trimmed = resp_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let val: Value = serde_json::from_str(trimmed)?;
-        if val.get("id") != Some(&json!(1)) {
-            continue;
-        }
-        if let Some(err) = val.get("error") {
-            return Err(anyhow!("MCP error from daemon: {err}"));
-        }
-        return Ok(val["result"].clone());
+        let deadline = tokio::time::Instant::now() + UDS_CLI_CALL_TIMEOUT;
+        let result = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(anyhow!(
+                    "timed out waiting for tool '{tool_name}' response on UDS"
+                ));
+            }
+            let frame_opt = tokio::time::timeout(remaining, reader.next())
+                .await
+                .map_err(|_| anyhow!("timed out waiting for tool '{tool_name}' response on UDS"))?;
+            let Some(frame) = frame_opt else {
+                return Err(anyhow!(
+                    "EOF waiting for tool '{tool_name}' response on UDS"
+                ));
+            };
+            let resp_line = frame.map_err(map_codec_err)?;
+            let trimmed = resp_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: Value = serde_json::from_str(trimmed)?;
+            if val.get("id") != Some(&json!(req_id)) {
+                continue;
+            }
+            if let Some(err) = val.get("error") {
+                return Err(anyhow!("MCP error from daemon: {err}"));
+            }
+            break val["result"].clone();
+        };
+        out.push(result);
     }
-    Err(anyhow!("EOF waiting for tool response on UDS"))
+    Ok(out)
 }
 
 /// Runs Streamable HTTP server while holding `mindex.lock` and also serving `mindex.sock` for local `stdio` sharing.
@@ -943,10 +1009,10 @@ pub async fn run_http_leader(
     );
 
     let http_res = crate::server::serve_http(addr, http_server, shutdown.clone()).await;
+    lease.unlink_socket();
     uds_shutdown.cancel();
     let _ = uds_task.await;
     drop(ready_tx);
-    lease.unlink_socket();
     store.close().await?;
     drop(lease);
     http_res?;

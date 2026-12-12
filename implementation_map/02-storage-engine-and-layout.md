@@ -20,7 +20,7 @@ Canonical specification for `mindex-store` persistence, indexing, and crash reco
    - **Why selected:** Wait-free `Searcher` snapshots over immutable segments (`IndexReader`), multi-threaded `IndexWriter::add_document()`, native BM25 scoring, custom code-aware tokenizers (snake_case/camelCase splitting so `mindex_query` or `TreeBuilder` matches sub-tokens!).
 
 ### Storage Trait Boundary
-`MemoryStore<B: KvBackend = SurrealKvBackend>` isolates transactions, bidirectional range iterators, WAL flush (`flush_wal(true)`), and graceful close behind `KvBackend`, keeping engine swaps (e.g., future `Fjall` backend) clean without rewriting `mindex-store` business logic.
+`MemoryStore<B: KvBackend = SurrealKvBackend>` isolates transactions, bidirectional range iterators, backend-agnostic `Durability` (`Eventual | Immediate`), WAL flush (`flush_wal(true)`), and graceful close behind `KvBackend` (with `StoreError::Backend` for non-SurrealKV implementations), keeping engine swaps (e.g., `MockKvBackend` or future `Fjall` backend) clean without leaking storage crate types into upper crates.
 
 ---
 
@@ -55,14 +55,15 @@ All keys use big-endian/ASCII prefix separation inside `KvBackend`:
 
 | Tantivy Field | Type / Options | Notes |
 | :--- | :--- | :--- |
-| `id` | `STRING \| STORED` | Exact 26-char ULID (`Term` deletes guarantee idempotent replay) |
+| `id` | `STRING` | Exact 26-char ULID (`Term` deletes guarantee idempotent replay; not `STORED`) |
+| `id_hi` + `id_lo` | `u64 \| FAST` | Columnar 128-bit ULID split across two fast fields so `FtsIndex::search` reconstructs `MemoryId` with zero doc-store decompression |
 | `created_at_ms` | `u64 \| FAST` | Fast field supporting `RangeQuery` (`FastFieldRangeWeight` in Tantivy 0.27) & recency filtering |
 | `namespace_prefix` + `namespace_exact` | `TEXT` (`ns_prefix` tokenizer) + `STRING` | `ns_prefix` indexes path prefixes (`repo`, `repo/mindex`, `repo/mindex/storage`); `namespace_exact` matches exact domain |
-| `kind` | `STRING \| FAST` | Fast facet filter |
-| `tags` + `tag_exact` | `TEXT` (`code_ident`, boost `BOOST_TAGS = 2.0`) + `STRING` | Supports both tokenized symbol recall and exact `tag_exact` pushdown |
-| `summary` | `TEXT` (`code_ident`, boost `BOOST_SUMMARY = 2.5`) | Primary high-signal lexical field (queried with `BoostQuery`) |
-| `body` | `TEXT` (`code_ident`, boost `BOOST_BODY = 1.0`) | Full atomic content |
-| `refs_text` | `TEXT` (`code_ident`, boost `BOOST_REFS = 1.5`) | Flattened filenames, git SHAs, branch names, session IDs |
+| `kind` | `STRING` | Exact facet filter |
+| `tags` + `tag_exact` | `TEXT` (`code_ident`, `WithFreqs`, boost `BOOST_TAGS = 2.0`) + `STRING` | Supports both tokenized symbol recall and exact `tag_exact` pushdown |
+| `summary` | `TEXT` (`code_ident`, `WithFreqs`, boost `BOOST_SUMMARY = 2.5`) | Primary high-signal lexical field (queried with `BoostQuery`) |
+| `body` | `TEXT` (`code_ident`, `WithFreqs`, boost `BOOST_BODY = 1.0`) | Full atomic content |
+| `refs_text` | `TEXT` (`code_ident`, `WithFreqs`, boost `BOOST_REFS = 1.5`) | Flattened filenames, git SHAs, branch names, session IDs |
 
 ### Tokenizer Chains
 1. Custom Rust `CodeIdentTokenizer` (`code_ident`) preserving original compound tokens (`foo_bar`, `TreeBuilder`) AND emitting lowercase split snake/camel/path/punctuation sub-tokens (`foo`, `bar`, `tree`, `builder`). Zero English stemming on code identifiers to avoid mangling symbol/crate names.
@@ -74,15 +75,16 @@ All keys use big-endian/ASCII prefix separation inside `KvBackend`:
 
 - **Source of Truth:** `SurrealKV` WAL + SSTables are the sole canonical durable store.
 - **Transactional FTS Outbox (`0x0Cftspend:`) & Watermark:**
-  - Every committed `remember` / `remember_batch` inserts `0x0Cftspend:<id>`.
-  - Background Tantivy micro-batcher commits pending docs with `PreparedCommit::set_payload`, deletes drained IDs idempotently (`delete_term(id)` + `add_document` under replay), evicts those exact committed IDs from `HotDeltaBuffer` via `evict_ids(&committed_ids)`, and deletes drained `0x0C` keys from KV (`0x0Ameta:tantivy_watermark` is only read as a legacy migration fallback, not updated on drain).
+  - Every committed `remember` / `remember_batch` captures `fts.current_epoch()` before `tx.commit()` and inserts `0x0Cftspend:<id>`.
+  - `rebuild_fts()` pins a KV MVCC snapshot and bumps `fts.bump_epoch()` immediately afterward; any live write carrying an `epoch < last_rebuild_epoch` automatically runs idempotently (`delete_term(id)` + `add_document`), eliminating duplicate Tantivy docs and lost writes across concurrent rebuilds.
+  - Background Tantivy micro-batcher commits pending docs with `PreparedCommit::set_payload`, evicts those exact committed IDs from `HotDeltaBuffer` via `evict_ids(&committed_ids)`, and deletes drained `0x0C` keys from KV (`0x0Ameta:tantivy_watermark` is only read as a legacy migration fallback, not updated on drain). Failed batch commits retain pending entries (marked idempotent) with capped exponential backoff rather than dropping them.
   - Using the explicit `0x0C` outbox instead of relying solely on sequential ULID ordering guarantees no items are skipped even when concurrent transactions finish out of ULID order.
 - **Schema Evolution & Crash Recovery:**
   1. `open()` opens `SurrealKV` and `Tantivy`; if `FtsIndex::open` catches `TantivyError::SchemaError`, it recreates the FTS directory (`needs_rebuild = true`).
   2. Hydrates `HotGraphCache` via streaming scan of `0x01mem:` and `0x02edge:`.
   3. If `needs_rebuild` is set OR `Tantivy` opened empty while persisted items exist (`hot_graph.node_count() > 0 && fts.num_docs() == 0`, e.g., deleted `fts/` directory), `open()` streams a full non-OOM rebuild from `0x01mem:` via `rebuild_fts()` (`META_SCHEMA_VERSION` versions the KV store independently).
   4. Otherwise replays all `0x0Cftspend:` items (plus items above legacy `0x0Ameta:tantivy_watermark` if present) before serving queries.
-- **Streaming `import_jsonl` & `scrub()`:**
-  - `import_jsonl` validates every line (via `validate_item_record` / `validate_edge_record`) upfront before writing any chunked batch transactions.
+- **Single-Pass `import_jsonl` & `scrub()`:**
+  - `import_jsonl` parses and validates every line in a single file pass (via `validate_item_record` / `validate_edge_record`), deduplicates intra-file duplicate IDs upfront before committing chunked transactions, and logs any skipped dangling edges.
   - `scrub()` streams persisted `0x01mem:` and `0x02edge:` records, returning a `ScrubReport` (`scanned_items`, `scanned_edges`, `findings` for secret leaks via `scrub_item`/`scrub_edge`, structural payload violations via `validate_item_structure`, self-relations, and dangling `from`/`to` edge endpoints).
   - Clean `close()` flushes Tantivy, calls `flush_wal(true)` on `SurrealKV`, and awaits storage close.

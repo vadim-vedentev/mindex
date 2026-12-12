@@ -8,10 +8,11 @@ pub mod fts;
 pub mod hot_cache;
 pub mod keys;
 
-pub use backend::{BoxFuture, KvBackend, KvIterator, KvReadTx, KvWriteTx, SurrealKvBackend};
+pub use backend::{
+    BoxFuture, Durability, KvBackend, KvIterator, KvReadTx, KvWriteTx, SurrealKvBackend,
+};
 pub use engine::{
     MemoryStore, RememberOutcome, ScrubFinding, ScrubReport, StoreConfig, StoreStats,
 };
 pub use error::StoreError;
-pub use hot_cache::{CompactNodeMeta, NamespaceInfo};
-pub use surrealkv::Durability;
+pub use hot_cache::{CompactNodeMeta, NamespaceInfo, RefMatchMode};

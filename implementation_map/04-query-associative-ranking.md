@@ -62,7 +62,7 @@ Each expanded result records an `AssociationReason` (e.g., `"2-hop caused_by via
 - **Temporal Time-Travel (`as_of: Option<u64>`):**
   - Filters out memories with `created_at_ms > as_of` and recomputes `EffectiveState` + 1-hop `card.edges` using only edges with `created_at_ms <= as_of`.
 - **Single-Snapshot Reads (`get_memories`) & Session Context (`context_bundle`):**
-  - `get_memories` fetches resolved IDs via batched `get_many` and edges via `get_edge_details_many`; `context_bundle` strictly scopes `active_files` and `git_branch` candidates to `req.namespace`, boosts `Verified` trust, prioritizes open `Task`s, and accurately reports `truncated`.
+  - `QueryEngine<B: KvBackend = SurrealKvBackend>` is generic over `KvBackend`. `get_memories` fetches resolved IDs via batched `get_many` and edges via `get_edge_details_many`; `context_bundle` uses exact reference matching (`RefMatchMode::Exact`) for `active_files`, `git_branch`, and `session_id` (eliminating substring collisions like `s1` vs `s10`), strictly scopes candidates to `req.namespace`, boosts `Verified` trust, prioritizes open `Task`s, and accurately reports `truncated`.
 
 ---
 
@@ -91,7 +91,7 @@ Agents often ask *"give me everything relevant that fits in 1,500 tokens"* or pa
   1. Sort ranked candidates descending by `(Score, MemoryId)`. If `cursor` is provided, decode `(score_hex, last_id, now_ms)` (returning `QueryError::InvalidCursor` on malformed tokens) and filter strictly after `(score, last_id)` while pinning `now_ms` against clock drift.
   2. Support `detail_level`:
      - `cards` (default): projected directly in RAM via `store.card()` with zero disk reads.
-     - `full`: batch-fetches full bodies via `store.get_many()` and 1-hop `EdgeAssertion`s via `store.get_edge_details_many()`.
+     - `full`: lazily batch-fetches full bodies (`store.get_many()`) and 1-hop `EdgeAssertion`s (`store.get_edge_details_many()`) in bounded chunks (`FULL_FETCH_CHUNK = 8`), halting disk reads as soon as `max_tokens` is reached.
      - `hybrid`: batch-fetches top-3 as `full`, remaining budget packed from RAM `store.card()`.
   3. Pack within `max_tokens` (returning empty hits with `truncated: remaining > 0` if `max_tokens == Some(0)`, or at least the first item otherwise).
   4. Return `{ hits, total_candidates, estimated_tokens, truncated, next_cursor }`.

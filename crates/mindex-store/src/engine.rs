@@ -1,8 +1,10 @@
-use crate::backend::{KvBackend, KvIterator, KvReadTx, KvWriteTx, SurrealKvBackend};
+use crate::backend::{Durability, KvBackend, KvIterator, KvReadTx, KvWriteTx, SurrealKvBackend};
 use crate::codec::{decode_edge, decode_item, encode_edge, encode_item};
 use crate::error::StoreError;
 use crate::fts::{CommitHook, FtsIndex};
-use crate::hot_cache::{CompactNodeMeta, HotDeltaBuffer, HotGraphCache, NamespaceInfo};
+use crate::hot_cache::{
+    CompactNodeMeta, HotDeltaBuffer, HotGraphCache, NamespaceInfo, RefMatchMode,
+};
 use crate::keys::{
     META_SCHEMA_VERSION, META_TANTIVY_WATERMARK, PREFIX_EDGE, PREFIX_EDGE_IN, PREFIX_EDGE_OUT,
     PREFIX_FTS_PENDING, PREFIX_MEM, PREFIX_REF, SCHEMA_VERSION_V2, date_bounds, date_key,
@@ -22,7 +24,6 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use surrealkv::Durability;
 use tokio::sync::Mutex;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -148,11 +149,7 @@ impl<B: KvBackend> MemoryStore<B> {
             })
         });
 
-        let fts = Arc::new(FtsIndex::open(
-            &fts_dir,
-            Arc::clone(&hot_delta),
-            commit_hook,
-        )?);
+        let fts = Arc::new(FtsIndex::open(fts_dir, Arc::clone(&hot_delta), commit_hook).await?);
 
         let dedup_stripes = Arc::new(std::array::from_fn(|_| Mutex::new(())));
 
@@ -236,9 +233,10 @@ impl<B: KvBackend> MemoryStore<B> {
         if force_full_rebuild || (self.hot_graph.node_count() > 0 && self.fts.num_docs() == 0) {
             let _ = self.rebuild_fts().await?;
         } else if !replay_items.is_empty() {
+            let epoch = self.fts.current_epoch();
             for item in replay_items {
                 self.hot_delta.insert(Arc::clone(&item));
-                self.fts.enqueue(item, true).await?;
+                self.fts.enqueue(item, true, epoch).await?;
             }
             self.fts.flush().await?;
         }
@@ -254,6 +252,54 @@ impl<B: KvBackend> MemoryStore<B> {
     #[must_use]
     pub fn data_dir(&self) -> &Path {
         &self.config.data_dir
+    }
+
+    /// Returns the number of live committed documents currently indexed in Tantivy.
+    #[must_use]
+    pub fn fts_num_docs(&self) -> u64 {
+        self.fts.num_docs()
+    }
+
+    async fn get_async(
+        &self,
+        id: MemoryId,
+    ) -> Result<Option<(MemoryItem, EffectiveState)>, StoreError> {
+        let backend = Arc::clone(&self.backend);
+        let hot_graph = Arc::clone(&self.hot_graph);
+        tokio::task::spawn_blocking(move || {
+            let tx = backend.begin_read()?;
+            let Some(raw) = tx.get(&mem_key(id))? else {
+                return Ok(None);
+            };
+            let item = decode_item(&raw)?;
+            let state = hot_graph.effective_state(id, None);
+            Ok(Some((item, state)))
+        })
+        .await?
+    }
+
+    async fn get_many_async(
+        &self,
+        ids: Vec<MemoryId>,
+    ) -> Result<Vec<(MemoryItem, EffectiveState)>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let backend = Arc::clone(&self.backend);
+        let hot_graph = Arc::clone(&self.hot_graph);
+        tokio::task::spawn_blocking(move || {
+            let tx = backend.begin_read()?;
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(raw) = tx.get(&mem_key(id))? {
+                    let item = decode_item(&raw)?;
+                    let state = hot_graph.effective_state(id, None);
+                    out.push((item, state));
+                }
+            }
+            Ok(out)
+        })
+        .await?
     }
 
     fn stripe_idx(ns: &Namespace) -> usize {
@@ -283,14 +329,17 @@ impl<B: KvBackend> MemoryStore<B> {
                 item.simhash,
                 self.config.auto_dedup_hamming,
             )
-            && let Some((existing_item, state)) = self.get(existing_id)?
         {
-            return Ok(RememberOutcome {
-                item: existing_item,
-                effective_state: state,
-                deduplicated_of: Some(existing_id),
-                edges_created: Vec::new(),
-            });
+            drop(dedup_guard);
+            if let Some((existing_item, state)) = self.get_async(existing_id).await? {
+                return Ok(RememberOutcome {
+                    item: existing_item,
+                    effective_state: state,
+                    deduplicated_of: Some(existing_id),
+                    edges_created: Vec::new(),
+                });
+            }
+            return Err(StoreError::MemoryNotFound(existing_id));
         }
 
         for edge in &edges {
@@ -299,6 +348,7 @@ impl<B: KvBackend> MemoryStore<B> {
             }
         }
 
+        let enqueue_epoch = self.fts.current_epoch();
         let mut tx = self.begin_write_tx()?;
         write_item_to_tx(&mut tx, &item)?;
 
@@ -318,7 +368,9 @@ impl<B: KvBackend> MemoryStore<B> {
 
         let item_arc = Arc::new(item);
         self.hot_delta.insert(Arc::clone(&item_arc));
-        self.fts.enqueue(Arc::clone(&item_arc), false).await?;
+        self.fts
+            .enqueue(Arc::clone(&item_arc), false, enqueue_epoch)
+            .await?;
 
         let state = self.hot_graph.effective_state(item_arc.id, None);
         Ok(RememberOutcome {
@@ -368,7 +420,7 @@ impl<B: KvBackend> MemoryStore<B> {
 
         enum Slot {
             Persist {
-                item: Box<MemoryItem>,
+                item: Arc<MemoryItem>,
                 edges: Vec<EdgeAssertion>,
             },
             Dedup {
@@ -378,10 +430,11 @@ impl<B: KvBackend> MemoryStore<B> {
 
         let mut slots = Vec::with_capacity(built.len());
         let mut accepted_ids = HashSet::new();
-        let mut intra_items: HashMap<MemoryId, MemoryItem> = HashMap::new();
+        let mut intra_items: HashMap<MemoryId, Arc<MemoryItem>> = HashMap::new();
         let mut intra_exact: HashMap<(u64, u64), MemoryId> = HashMap::new();
         let mut intra_simhash: HashMap<Namespace, Vec<(MemoryId, u64)>> = HashMap::new();
         let mut intra_inactive: HashSet<MemoryId> = HashSet::new();
+        let mut persist_count = 0_usize;
 
         for entry in built {
             if entry.auto_mode {
@@ -407,11 +460,12 @@ impl<B: KvBackend> MemoryStore<B> {
                 }
 
                 if dedup_hit.is_none() {
-                    dedup_hit = self.hot_graph.find_auto_duplicate(
+                    dedup_hit = self.hot_graph.find_auto_duplicate_excluding(
                         &entry.item.namespace,
                         entry.item.content_hash,
                         entry.item.simhash,
                         self.config.auto_dedup_hamming,
+                        Some(&intra_inactive),
                     );
                 }
 
@@ -438,41 +492,46 @@ impl<B: KvBackend> MemoryStore<B> {
 
             let id = entry.item.id;
             let ns_hash = xxh3_64(entry.item.namespace.as_str().as_bytes());
+            let item_arc = Arc::new(entry.item);
             accepted_ids.insert(id);
-            intra_exact.insert((ns_hash, entry.item.content_hash), id);
+            intra_exact.insert((ns_hash, item_arc.content_hash), id);
             intra_simhash
-                .entry(entry.item.namespace.clone())
+                .entry(item_arc.namespace.clone())
                 .or_default()
-                .push((id, entry.item.simhash));
-            intra_items.insert(id, entry.item.clone());
+                .push((id, item_arc.simhash));
+            intra_items.insert(id, Arc::clone(&item_arc));
+            persist_count += 1;
             slots.push(Slot::Persist {
-                item: Box::new(entry.item),
+                item: item_arc,
                 edges: entry.edges,
             });
         }
 
-        let mut tx = self.begin_write_tx()?;
-        for slot in &slots {
-            if let Slot::Persist { item, edges } = slot {
-                write_item_to_tx(&mut tx, item)?;
-                for edge in edges {
-                    write_edge_to_tx(&mut tx, edge)?;
+        let mut persisted_arcs = Vec::with_capacity(persist_count);
+        let enqueue_epoch = self.fts.current_epoch();
+        if persist_count > 0 {
+            let mut tx = self.begin_write_tx()?;
+            for slot in &slots {
+                if let Slot::Persist { item, edges } = slot {
+                    write_item_to_tx(&mut tx, item)?;
+                    for edge in edges {
+                        write_edge_to_tx(&mut tx, edge)?;
+                    }
                 }
             }
-        }
-        tx.commit().await?;
+            tx.commit().await?;
 
-        let mut persisted_arcs = Vec::with_capacity(slots.len());
-        for slot in &slots {
-            if let Slot::Persist { item, .. } = slot {
-                self.hot_graph.insert_item(item);
-                persisted_arcs.push(Arc::new((**item).clone()));
+            for slot in &slots {
+                if let Slot::Persist { item, .. } = slot {
+                    self.hot_graph.insert_item(item);
+                    persisted_arcs.push(Arc::clone(item));
+                }
             }
-        }
-        for slot in &slots {
-            if let Slot::Persist { edges, .. } = slot {
-                for edge in edges {
-                    let _ = self.hot_graph.insert_edge(edge);
+            for slot in &slots {
+                if let Slot::Persist { edges, .. } = slot {
+                    for edge in edges {
+                        let _ = self.hot_graph.insert_edge(edge);
+                    }
                 }
             }
         }
@@ -480,8 +539,26 @@ impl<B: KvBackend> MemoryStore<B> {
 
         for item_arc in persisted_arcs {
             self.hot_delta.insert(Arc::clone(&item_arc));
-            self.fts.enqueue(item_arc, false).await?;
+            self.fts.enqueue(item_arc, false, enqueue_epoch).await?;
         }
+
+        // Batch-fetch any external dedup targets on a blocking worker (outside stripe locks).
+        let mut ext_dedup_ids = Vec::new();
+        let mut ext_seen = HashSet::new();
+        for slot in &slots {
+            if let Slot::Dedup { target_id } = slot
+                && !intra_items.contains_key(target_id)
+                && ext_seen.insert(*target_id)
+            {
+                ext_dedup_ids.push(*target_id);
+            }
+        }
+        let ext_map: HashMap<MemoryId, (MemoryItem, EffectiveState)> = self
+            .get_many_async(ext_dedup_ids)
+            .await?
+            .into_iter()
+            .map(|(it, st)| (it.id, (it, st)))
+            .collect();
 
         let mut outcomes = Vec::with_capacity(slots.len());
         for slot in slots {
@@ -490,7 +567,7 @@ impl<B: KvBackend> MemoryStore<B> {
                     let state = self.hot_graph.effective_state(item.id, None);
                     let edges_created = edges.into_iter().map(|e| e.id).collect();
                     outcomes.push(RememberOutcome {
-                        item: *item,
+                        item: (*item).clone(),
                         effective_state: state,
                         deduplicated_of: None,
                         edges_created,
@@ -499,11 +576,11 @@ impl<B: KvBackend> MemoryStore<B> {
                 Slot::Dedup { target_id } => {
                     let (item, state) = if let Some(item) = intra_items.get(&target_id) {
                         (
-                            item.clone(),
+                            (**item).clone(),
                             self.hot_graph.effective_state(target_id, None),
                         )
-                    } else if let Some(found) = self.get(target_id)? {
-                        found
+                    } else if let Some(found) = ext_map.get(&target_id) {
+                        found.clone()
                     } else {
                         return Err(StoreError::MemoryNotFound(target_id));
                     };
@@ -670,18 +747,32 @@ impl<B: KvBackend> MemoryStore<B> {
         self.hot_graph.shared_reference_peers(id, cap_per_ref)
     }
 
-    /// Scans reference index entries newest-first using RAM key index + targeted prefix scans.
+    /// Scans reference index entries newest-first using substring containment semantics.
     pub fn scan_by_reference(
         &self,
         ref_kind: Option<u8>,
         value_query: &str,
         limit: usize,
     ) -> Result<Vec<MemoryId>, StoreError> {
+        self.scan_by_reference_with_mode(ref_kind, value_query, RefMatchMode::Contains, limit)
+    }
+
+    /// Scans reference index entries newest-first using RAM `BTreeMap` lookup (`Exact`/`Prefix`/`Contains`)
+    /// plus targeted KV prefix scans whenever a hot ref bucket was truncated past 128 peers.
+    pub fn scan_by_reference_with_mode(
+        &self,
+        ref_kind: Option<u8>,
+        value_query: &str,
+        mode: RefMatchMode,
+        limit: usize,
+    ) -> Result<Vec<MemoryId>, StoreError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let needle = value_query.trim().to_ascii_lowercase();
-        let matched = self.hot_graph.matching_ref_keys(ref_kind, &needle, limit);
+        let matched = self
+            .hot_graph
+            .matching_ref_keys_with_mode(ref_kind, &needle, mode, limit);
         if matched.is_empty() {
             return Ok(Vec::new());
         }
@@ -1042,17 +1133,24 @@ impl<B: KvBackend> MemoryStore<B> {
 
     pub async fn flush(&self) -> Result<(), StoreError> {
         self.fts.flush().await?;
-        self.backend.flush_wal(true)?;
+        let backend = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || backend.flush_wal(true)).await??;
         Ok(())
     }
 
     /// Rebuilds the entire Tantivy full-text index cleanly by streaming KV snapshot chunks.
     pub async fn rebuild_fts(&self) -> Result<usize, StoreError> {
-        let (chunk_tx, done_rx) = self.fts.start_rebuild_async().await?;
+        let (chunk_tx, epoch_tx, done_rx) = self.fts.start_rebuild_async().await?;
         let backend = Arc::clone(&self.backend);
+        let fts = Arc::clone(&self.fts);
 
         let stream_res = tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
             let tx = backend.begin_read()?;
+            // Bump epoch immediately AFTER pinning the MVCC snapshot so any concurrent live write
+            // that committed into this snapshot carries `epoch < new_epoch` and runs idempotently.
+            let new_epoch = fts.bump_epoch();
+            let _ = epoch_tx.send(new_epoch);
+
             let mut iter = tx.range(&[PREFIX_MEM], &[PREFIX_MEM + 1])?;
             iter.seek_first()?;
             let mut chunk = Vec::with_capacity(REBUILD_CHUNK_SIZE);
@@ -1118,121 +1216,64 @@ impl<B: KvBackend> MemoryStore<B> {
         Ok(count)
     }
 
-    /// Validates a JSONL export file line-by-line before streaming validated batched writes into KV & FTS.
+    /// Parses and validates a JSONL snapshot in a single pass, deduplicating intra-file IDs
+    /// before committing validated batched transactions into KV & FTS.
     pub async fn import_jsonl(&self, path: &Path) -> Result<(usize, usize), StoreError> {
-        enum ImportChunk {
-            Memories(Vec<MemoryItem>),
-            Edges(Vec<EdgeAssertion>),
-        }
-
-        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<ImportChunk>(4);
         let import_path = path.to_path_buf();
-
-        let reader_handle = tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
-            validate_jsonl_file(&import_path)?;
-
-            {
-                let file = File::open(&import_path)?;
-                let reader = BufReader::new(file);
-                let mut mem_batch = Vec::with_capacity(IMPORT_BATCH_SIZE);
-                for line in reader.lines() {
-                    let line = line?;
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let JsonlRecord::Memory(m) = serde_json::from_str::<JsonlRecord>(trimmed)? {
-                        mem_batch.push(m);
-                        if mem_batch.len() >= IMPORT_BATCH_SIZE {
-                            let full = std::mem::replace(
-                                &mut mem_batch,
-                                Vec::with_capacity(IMPORT_BATCH_SIZE),
-                            );
-                            if chunk_tx.blocking_send(ImportChunk::Memories(full)).is_err() {
-                                return Err(StoreError::IndexerClosed);
-                            }
-                        }
-                    }
-                }
-                if !mem_batch.is_empty()
-                    && chunk_tx
-                        .blocking_send(ImportChunk::Memories(mem_batch))
-                        .is_err()
-                {
-                    return Err(StoreError::IndexerClosed);
-                }
-            }
-
-            {
-                let file_edges = File::open(&import_path)?;
-                let reader_edges = BufReader::new(file_edges);
-                let mut edge_batch = Vec::with_capacity(IMPORT_BATCH_SIZE);
-                for line in reader_edges.lines() {
-                    let line = line?;
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let JsonlRecord::Edge(e) = serde_json::from_str::<JsonlRecord>(trimmed)? {
-                        edge_batch.push(e);
-                        if edge_batch.len() >= IMPORT_BATCH_SIZE {
-                            let full = std::mem::replace(
-                                &mut edge_batch,
-                                Vec::with_capacity(IMPORT_BATCH_SIZE),
-                            );
-                            if chunk_tx.blocking_send(ImportChunk::Edges(full)).is_err() {
-                                return Err(StoreError::IndexerClosed);
-                            }
-                        }
-                    }
-                }
-                if !edge_batch.is_empty()
-                    && chunk_tx
-                        .blocking_send(ImportChunk::Edges(edge_batch))
-                        .is_err()
-                {
-                    return Err(StoreError::IndexerClosed);
-                }
-            }
-
-            Ok(())
-        });
+        let (parsed_memories, parsed_edges) =
+            tokio::task::spawn_blocking(move || parse_and_validate_jsonl(&import_path)).await??;
 
         let mut imported_mem = 0_usize;
-        let mut imported_edges = 0_usize;
-        while let Some(chunk) = chunk_rx.recv().await {
-            match chunk {
-                ImportChunk::Memories(raw_items) => {
-                    let filtered: Vec<MemoryItem> = raw_items
-                        .into_iter()
-                        .filter(|m| !self.hot_graph.contains(m.id))
-                        .collect();
-                    if !filtered.is_empty() {
-                        imported_mem += self.commit_import_items(filtered).await?;
-                    }
-                }
-                ImportChunk::Edges(raw_edges) => {
-                    let filtered: Vec<EdgeAssertion> = raw_edges
-                        .into_iter()
-                        .filter(|e| {
-                            self.hot_graph.contains(e.from)
-                                && self.hot_graph.contains(e.to)
-                                && !self.hot_graph.contains_edge(e.from, e.id)
-                        })
-                        .collect();
-                    if !filtered.is_empty() {
-                        imported_edges += self.commit_import_edges(filtered).await?;
-                    }
-                }
+        let mut mem_batch = Vec::with_capacity(IMPORT_BATCH_SIZE);
+        for item in parsed_memories {
+            if self.hot_graph.contains(item.id) {
+                continue;
+            }
+            mem_batch.push(item);
+            if mem_batch.len() >= IMPORT_BATCH_SIZE {
+                let batch =
+                    std::mem::replace(&mut mem_batch, Vec::with_capacity(IMPORT_BATCH_SIZE));
+                imported_mem += self.commit_import_items(batch).await?;
             }
         }
+        if !mem_batch.is_empty() {
+            imported_mem += self.commit_import_items(mem_batch).await?;
+        }
 
-        reader_handle.await??;
+        let mut imported_edges = 0_usize;
+        let mut skipped_dangling = 0_usize;
+        let mut edge_batch = Vec::with_capacity(IMPORT_BATCH_SIZE);
+        for edge in parsed_edges {
+            if self.hot_graph.contains_edge(edge.from, edge.id) {
+                continue;
+            }
+            if !self.hot_graph.contains(edge.from) || !self.hot_graph.contains(edge.to) {
+                skipped_dangling += 1;
+                continue;
+            }
+            edge_batch.push(edge);
+            if edge_batch.len() >= IMPORT_BATCH_SIZE {
+                let batch =
+                    std::mem::replace(&mut edge_batch, Vec::with_capacity(IMPORT_BATCH_SIZE));
+                imported_edges += self.commit_import_edges(batch).await?;
+            }
+        }
+        if !edge_batch.is_empty() {
+            imported_edges += self.commit_import_edges(edge_batch).await?;
+        }
+        if skipped_dangling > 0 {
+            tracing::warn!(
+                skipped_dangling,
+                "import_jsonl skipped edges with missing endpoints"
+            );
+        }
+
         self.fts.flush().await?;
         Ok((imported_mem, imported_edges))
     }
 
     async fn commit_import_items(&self, batch: Vec<MemoryItem>) -> Result<usize, StoreError> {
+        let enqueue_epoch = self.fts.current_epoch();
         let mut tx = self.begin_write_tx()?;
         for item in &batch {
             write_item_to_tx(&mut tx, item)?;
@@ -1244,7 +1285,7 @@ impl<B: KvBackend> MemoryStore<B> {
             self.hot_graph.insert_item(&item);
             let arc = Arc::new(item);
             self.hot_delta.insert(Arc::clone(&arc));
-            self.fts.enqueue(arc, true).await?;
+            self.fts.enqueue(arc, true, enqueue_epoch).await?;
         }
         Ok(count)
     }
@@ -1270,15 +1311,23 @@ impl<B: KvBackend> MemoryStore<B> {
     pub async fn close(&self) -> Result<(), StoreError> {
         self.fts.flush().await?;
         self.fts.shutdown().await;
-        self.backend.flush_wal(true)?;
+        let backend = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || backend.flush_wal(true)).await??;
         self.backend.close().await?;
         Ok(())
     }
 }
 
-fn validate_jsonl_file(path: &Path) -> Result<(), StoreError> {
+fn parse_and_validate_jsonl(
+    path: &Path,
+) -> Result<(Vec<MemoryItem>, Vec<EdgeAssertion>), StoreError> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
+    let mut memories = Vec::new();
+    let mut edges = Vec::new();
+    let mut seen_mem_ids = HashSet::new();
+    let mut seen_edge_ids = HashSet::new();
+
     for (idx, line) in reader.lines().enumerate() {
         let line_no = idx + 1;
         let raw = line?;
@@ -1297,16 +1346,22 @@ fn validate_jsonl_file(path: &Path) -> Result<(), StoreError> {
                     line: line_no,
                     message: e.to_string(),
                 })?;
+                if seen_mem_ids.insert(item.id) {
+                    memories.push(item);
+                }
             }
             JsonlRecord::Edge(edge) => {
                 validate_edge_record(&edge).map_err(|e| StoreError::InvalidImportLine {
                     line: line_no,
                     message: e.to_string(),
                 })?;
+                if seen_edge_ids.insert(edge.id) {
+                    edges.push(edge);
+                }
             }
         }
     }
-    Ok(())
+    Ok((memories, edges))
 }
 
 fn decode_ns_key_ts_id(key: &[u8]) -> Result<Option<(u64, MemoryId)>, StoreError> {

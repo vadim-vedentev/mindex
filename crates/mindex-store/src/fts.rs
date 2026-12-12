@@ -7,15 +7,16 @@ use mindex_core::{
 };
 use std::collections::HashSet;
 use std::ops::Bound;
-use std::path::Path;
-use std::str::FromStr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tantivy::TantivyError;
 use tantivy::collector::TopDocs;
+use tantivy::columnar::Column;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, RangeQuery, TermQuery};
 use tantivy::schema::{
-    FAST, Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
+    FAST, Field, IndexRecordOption, STRING, Schema, TextFieldIndexing, TextOptions,
 };
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer, TokenizerManager};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
@@ -24,6 +25,8 @@ use tokio::sync::{mpsc, oneshot};
 const INDEX_WRITER_HEAP_BYTES: usize = 32 * 1024 * 1024;
 const MICRO_BATCH_MAX: usize = 256;
 const MICRO_BATCH_TIMEOUT_MS: u64 = 50;
+const RETRY_BASE_BACKOFF_MS: u64 = 200;
+const RETRY_MAX_BACKOFF_MS: u64 = 5_000;
 
 /// Async hook invoked after Tantivy `commit()` + `reader.reload()` to prune committed `0x0C` outbox keys.
 pub type CommitHook =
@@ -107,6 +110,8 @@ impl Tokenizer for NsPrefixTokenizer {
 #[derive(Clone, Copy)]
 struct Fields {
     id: Field,
+    id_hi: Field,
+    id_lo: Field,
     created_at_ms: Field,
     namespace_prefix: Field,
     namespace_exact: Field,
@@ -121,6 +126,7 @@ struct Fields {
 struct PendingEntry {
     item: Arc<MemoryItem>,
     idempotent: bool,
+    epoch: u64,
 }
 
 enum BatchMsg {
@@ -128,14 +134,16 @@ enum BatchMsg {
     Flush(oneshot::Sender<Result<(), StoreError>>),
     Rebuild {
         rx: mpsc::Receiver<Vec<Arc<MemoryItem>>>,
+        epoch_rx: oneshot::Receiver<u64>,
         done: oneshot::Sender<Result<usize, StoreError>>,
     },
     Shutdown(oneshot::Sender<()>),
 }
 
-/// Sender for streaming `MemoryItem` batches into an in-progress FTS rebuild and completion receiver.
+/// Channels coordinating a streaming rebuild: item chunks, post-snapshot epoch stamp, and result.
 pub type RebuildChannel = (
     mpsc::Sender<Vec<Arc<MemoryItem>>>,
+    oneshot::Sender<u64>,
     oneshot::Receiver<Result<usize, StoreError>>,
 );
 
@@ -145,34 +153,40 @@ pub struct FtsIndex {
     fields: Fields,
     tx: mpsc::Sender<BatchMsg>,
     needs_rebuild: bool,
+    rebuild_epoch: Arc<AtomicU64>,
 }
 
 impl FtsIndex {
-    pub fn open(
-        fts_dir: &Path,
+    /// Opens or creates the Tantivy index inside `spawn_blocking` and starts the async micro-batcher.
+    pub async fn open(
+        fts_dir: PathBuf,
         hot_delta: Arc<HotDeltaBuffer>,
         commit_hook: CommitHook,
     ) -> Result<Self, StoreError> {
-        std::fs::create_dir_all(fts_dir)?;
+        let (index, reader, writer, fields, needs_rebuild) =
+            tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+                std::fs::create_dir_all(&fts_dir)?;
 
-        let (schema, fields) = build_schema();
-        let tokenizers = build_tokenizers();
+                let (schema, fields) = build_schema();
+                let tokenizers = build_tokenizers();
 
-        let (index, needs_rebuild) = open_or_recreate_index(fts_dir, schema, tokenizers)?;
+                let (index, needs_rebuild) = open_or_recreate_index(&fts_dir, schema, tokenizers)?;
 
-        let reader = index
-            .reader_builder()
-            .reload_policy(ReloadPolicy::Manual)
-            .try_into()?;
+                let reader = index
+                    .reader_builder()
+                    .reload_policy(ReloadPolicy::Manual)
+                    .try_into()?;
 
-        let writer = index.writer_with_num_threads(2, INDEX_WRITER_HEAP_BYTES)?;
+                let writer = index.writer_with_num_threads(2, INDEX_WRITER_HEAP_BYTES)?;
+                Ok((index, reader, writer, fields, needs_rebuild))
+            })
+            .await??;
+
         let (tx, rx) = mpsc::channel(4096);
-
         let reader_clone = reader.clone();
-        let index_clone = index.clone();
         tokio::spawn(run_batcher_loop(
             rx,
-            index_clone,
+            index,
             writer,
             reader_clone,
             fields,
@@ -185,6 +199,7 @@ impl FtsIndex {
             fields,
             tx,
             needs_rebuild,
+            rebuild_epoch: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -194,15 +209,36 @@ impl FtsIndex {
         self.needs_rebuild
     }
 
-    /// Returns the number of committed documents currently visible to Tantivy readers.
+    /// Returns the number of live committed documents currently visible to Tantivy readers.
     #[must_use]
     pub fn num_docs(&self) -> u64 {
         self.reader.searcher().num_docs()
     }
 
-    pub async fn enqueue(&self, item: Arc<MemoryItem>, idempotent: bool) -> Result<(), StoreError> {
+    /// Captures the current rebuild epoch before a KV write commits.
+    #[must_use]
+    pub fn current_epoch(&self) -> u64 {
+        self.rebuild_epoch.load(Ordering::Acquire)
+    }
+
+    /// Advances the rebuild epoch immediately after pinning a KV rebuild snapshot.
+    #[must_use]
+    pub fn bump_epoch(&self) -> u64 {
+        self.rebuild_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub async fn enqueue(
+        &self,
+        item: Arc<MemoryItem>,
+        idempotent: bool,
+        epoch: u64,
+    ) -> Result<(), StoreError> {
         self.tx
-            .send(BatchMsg::Index(PendingEntry { item, idempotent }))
+            .send(BatchMsg::Index(PendingEntry {
+                item,
+                idempotent,
+                epoch,
+            }))
             .await
             .map_err(|_| StoreError::IndexerClosed)
     }
@@ -219,15 +255,17 @@ impl FtsIndex {
     /// Starts a streaming rebuild asynchronously waiting for channel capacity if needed.
     pub async fn start_rebuild_async(&self) -> Result<RebuildChannel, StoreError> {
         let (chunk_tx, chunk_rx) = mpsc::channel(16);
+        let (epoch_tx, epoch_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
         self.tx
             .send(BatchMsg::Rebuild {
                 rx: chunk_rx,
+                epoch_rx,
                 done: done_tx,
             })
             .await
             .map_err(|_| StoreError::IndexerClosed)?;
-        Ok((chunk_tx, done_rx))
+        Ok((chunk_tx, epoch_tx, done_rx))
     }
 
     pub async fn shutdown(&self) {
@@ -348,13 +386,26 @@ impl FtsIndex {
         let top_docs =
             searcher.search(&final_query, &TopDocs::with_limit(limit).order_by_score())?;
 
+        // Reconstruct 128-bit ULIDs directly from columnar fast fields (zero doc-store decompression).
+        let mut seg_cols: Vec<Option<(Column<u64>, Column<u64>)>> =
+            vec![None; searcher.segment_readers().len()];
         let mut results = Vec::with_capacity(top_docs.len());
         for (score, addr) in top_docs {
-            let doc: TantivyDocument = searcher.doc(addr)?;
-            if let Some(id_str) = doc.get_first(self.fields.id).and_then(|v| v.as_str())
-                && let Ok(id) = MemoryId::from_str(id_str)
-            {
-                results.push((id, score));
+            let ord = addr.segment_ord as usize;
+            if let Some(slot) = seg_cols.get_mut(ord) {
+                if slot.is_none() {
+                    let sr = searcher.segment_reader(addr.segment_ord);
+                    let hi = sr.fast_fields().u64("id_hi")?;
+                    let lo = sr.fast_fields().u64("id_lo")?;
+                    *slot = Some((hi, lo));
+                }
+                if let Some((ref hi_col, ref lo_col)) = *slot
+                    && let (Some(hi), Some(lo)) =
+                        (hi_col.first(addr.doc_id), lo_col.first(addr.doc_id))
+                {
+                    let raw = (u128::from(hi) << 64) | u128::from(lo);
+                    results.push((MemoryId::from_bytes(raw.to_be_bytes()), score));
+                }
             }
         }
         Ok(results)
@@ -366,7 +417,7 @@ fn build_schema() -> (Schema, Fields) {
     let code_text = TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
             .set_tokenizer("code_ident")
-            .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            .set_index_option(IndexRecordOption::WithFreqs),
     );
     let ns_prefix_opts = TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
@@ -375,11 +426,13 @@ fn build_schema() -> (Schema, Fields) {
     );
 
     let fields = Fields {
-        id: schema_builder.add_text_field("id", STRING | STORED),
+        id: schema_builder.add_text_field("id", STRING),
+        id_hi: schema_builder.add_u64_field("id_hi", FAST),
+        id_lo: schema_builder.add_u64_field("id_lo", FAST),
         created_at_ms: schema_builder.add_u64_field("created_at_ms", FAST),
         namespace_prefix: schema_builder.add_text_field("namespace_prefix", ns_prefix_opts),
         namespace_exact: schema_builder.add_text_field("namespace_exact", STRING),
-        kind: schema_builder.add_text_field("kind", STRING | FAST),
+        kind: schema_builder.add_text_field("kind", STRING),
         tag_exact: schema_builder.add_text_field("tag_exact", STRING),
         tags: schema_builder.add_text_field("tags", code_text.clone()),
         summary: schema_builder.add_text_field("summary", code_text.clone()),
@@ -397,7 +450,7 @@ fn build_tokenizers() -> TokenizerManager {
 }
 
 fn open_or_recreate_index(
-    fts_dir: &Path,
+    fts_dir: &std::path::Path,
     schema: Schema,
     tokenizers: TokenizerManager,
 ) -> Result<(Index, bool), StoreError> {
@@ -428,7 +481,10 @@ fn open_or_recreate_index(
 
 fn to_tantivy_doc(fields: Fields, item: &MemoryItem) -> TantivyDocument {
     let mut doc = TantivyDocument::new();
+    let raw_id = u128::from_be_bytes(item.id.to_bytes());
     doc.add_text(fields.id, item.id.to_string());
+    doc.add_u64(fields.id_hi, (raw_id >> 64) as u64);
+    doc.add_u64(fields.id_lo, raw_id as u64);
     doc.add_u64(fields.created_at_ms, item.created_at_ms);
     doc.add_text(fields.namespace_prefix, item.namespace.as_str());
     doc.add_text(fields.namespace_exact, item.namespace.as_str());
@@ -464,6 +520,8 @@ struct BatcherState {
     commit_hook: CommitHook,
     pending: Vec<PendingEntry>,
     batch_deadline: Option<tokio::time::Instant>,
+    last_rebuild_epoch: u64,
+    consecutive_failures: u32,
     flush_waiters: Vec<oneshot::Sender<Result<(), StoreError>>>,
     shutdown_waiter: Option<oneshot::Sender<()>>,
 }
@@ -490,8 +548,8 @@ impl BatcherState {
                 self.flush_waiters.push(tx);
                 MsgOutcome::Continue(true)
             }
-            Some(BatchMsg::Rebuild { rx, done }) => {
-                let ok = self.handle_rebuild(rx, done).await;
+            Some(BatchMsg::Rebuild { rx, epoch_rx, done }) => {
+                let ok = self.handle_rebuild(rx, epoch_rx, done).await;
                 if ok {
                     MsgOutcome::Continue(
                         !self.flush_waiters.is_empty() || self.pending.len() >= MICRO_BATCH_MAX,
@@ -511,6 +569,7 @@ impl BatcherState {
     async fn handle_rebuild(
         &mut self,
         chunk_rx: mpsc::Receiver<Vec<Arc<MemoryItem>>>,
+        epoch_rx: oneshot::Receiver<u64>,
         done: oneshot::Sender<Result<usize, StoreError>>,
     ) -> bool {
         let writer = match self.writer.take() {
@@ -547,6 +606,10 @@ impl BatcherState {
             }
         };
 
+        if let Ok(rebuilt_epoch) = epoch_rx.await {
+            self.last_rebuild_epoch = self.last_rebuild_epoch.max(rebuilt_epoch);
+        }
+
         match res {
             Ok((count, rebuilt_ids)) => {
                 let rebuilt_set: HashSet<MemoryId> = rebuilt_ids.iter().copied().collect();
@@ -573,7 +636,12 @@ impl BatcherState {
     async fn flush_pending(&mut self) -> bool {
         self.batch_deadline = None;
         if !self.pending.is_empty() {
-            let batch = std::mem::take(&mut self.pending);
+            let mut batch = std::mem::take(&mut self.pending);
+            for entry in &mut batch {
+                if entry.epoch < self.last_rebuild_epoch {
+                    entry.idempotent = true;
+                }
+            }
             let writer = match self.writer.take() {
                 Some(w) => w,
                 None => match self
@@ -583,6 +651,7 @@ impl BatcherState {
                     Ok(w) => w,
                     Err(e) => {
                         let msg = e.to_string();
+                        self.pending = batch;
                         for waiter in self.flush_waiters.drain(..) {
                             let _ = waiter.send(Err(StoreError::FtsBatchFailed(msg.clone())));
                         }
@@ -591,7 +660,7 @@ impl BatcherState {
                 },
             };
 
-            let (w_res, commit_res) = exec_commit_batch(
+            let (w_res, returned_batch, commit_res) = exec_commit_batch(
                 &self.index,
                 writer,
                 self.reader.clone(),
@@ -604,7 +673,23 @@ impl BatcherState {
 
             let err_msg = commit_res.as_ref().err().map(ToString::to_string);
             if let Some(ref e) = err_msg {
-                tracing::error!(error = %e, "tantivy micro-batch commit failed");
+                tracing::error!(error = %e, "tantivy micro-batch commit failed; retaining batch for retry");
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                if let Some(mut retry_batch) = returned_batch {
+                    for entry in &mut retry_batch {
+                        entry.idempotent = true;
+                    }
+                    retry_batch.extend(std::mem::take(&mut self.pending));
+                    self.pending = retry_batch;
+                    let shift = self.consecutive_failures.saturating_sub(1).min(4);
+                    let backoff_ms = (RETRY_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift))
+                        .min(RETRY_MAX_BACKOFF_MS);
+                    self.batch_deadline = Some(
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(backoff_ms),
+                    );
+                }
+            } else {
+                self.consecutive_failures = 0;
             }
             for waiter in self.flush_waiters.drain(..) {
                 let msg_res = match &err_msg {
@@ -650,6 +735,8 @@ async fn run_batcher_loop(
         commit_hook,
         pending: Vec::with_capacity(MICRO_BATCH_MAX),
         batch_deadline: None,
+        last_rebuild_epoch: 0,
+        consecutive_failures: 0,
         flush_waiters: Vec::new(),
         shutdown_waiter: None,
     };
@@ -711,49 +798,54 @@ async fn exec_commit_batch(
     batch: Vec<PendingEntry>,
     hot_delta: &Arc<HotDeltaBuffer>,
     commit_hook: &CommitHook,
-) -> (Result<IndexWriter, StoreError>, Result<(), StoreError>) {
+) -> (
+    Result<IndexWriter, StoreError>,
+    Option<Vec<PendingEntry>>,
+    Result<(), StoreError>,
+) {
     let committed_ids: Vec<MemoryId> = batch.iter().map(|e| e.item.id).collect();
     let max_id = committed_ids.iter().copied().max();
     let count = batch.len();
 
     let res = tokio::task::spawn_blocking(move || {
-        let inner = || -> Result<(), StoreError> {
-            for entry in batch {
-                if entry.idempotent {
-                    let term = Term::from_field_text(fields.id, &entry.item.id.to_string());
-                    writer.delete_term(term);
+        let inner =
+            |entries: &[PendingEntry], writer: &mut IndexWriter| -> Result<(), StoreError> {
+                for entry in entries {
+                    if entry.idempotent {
+                        let term = Term::from_field_text(fields.id, &entry.item.id.to_string());
+                        writer.delete_term(term);
+                    }
+                    writer.add_document(to_tantivy_doc(fields, &entry.item))?;
                 }
-                writer.add_document(to_tantivy_doc(fields, &entry.item))?;
-            }
-            let mut prep = writer.prepare_commit()?;
-            if let Some(id) = max_id {
-                prep.set_payload(&format!("batch:{count}:max={id}"));
-            }
-            prep.commit()?;
-            reader.reload()?;
-            Ok(())
-        };
-        let status = inner();
-        (writer, status)
+                let mut prep = writer.prepare_commit()?;
+                if let Some(id) = max_id {
+                    prep.set_payload(&format!("batch:{count}:max={id}"));
+                }
+                prep.commit()?;
+                reader.reload()?;
+                Ok(())
+            };
+        let status = inner(&batch, &mut writer);
+        (writer, batch, status)
     })
     .await;
 
     match res {
-        Ok((w, Ok(()))) => {
+        Ok((w, _batch, Ok(()))) => {
             hot_delta.evict_ids(&committed_ids);
             if !committed_ids.is_empty()
                 && let Err(e) = commit_hook(committed_ids).await
             {
                 tracing::warn!(error = %e, "failed to prune 0x0C fts_pending outbox entries");
             }
-            (Ok(w), Ok(()))
+            (Ok(w), None, Ok(()))
         }
-        Ok((w, Err(e))) => (Ok(w), Err(e)),
+        Ok((w, batch, Err(e))) => (Ok(w), Some(batch), Err(e)),
         Err(join_err) => {
             let recreated = index
                 .writer_with_num_threads(2, INDEX_WRITER_HEAP_BYTES)
                 .map_err(StoreError::from);
-            (recreated, Err(StoreError::TaskJoin(join_err)))
+            (recreated, None, Err(StoreError::TaskJoin(join_err)))
         }
     }
 }

@@ -1,5 +1,5 @@
 use mindex_core::{MemoryId, Namespace, RefTarget};
-use mindex_query::{DetailLevel, MemoryQuery, QueryEngine, RefQuery, StatusFilter};
+use mindex_query::{DetailLevel, MemoryQuery, QueryEngine, RefMatchMode, RefQuery, StatusFilter};
 use mindex_store::MemoryStore;
 use rmcp::{
     ErrorData as McpError,
@@ -161,6 +161,7 @@ pub fn read_resource_uri(
                 reference: Some(RefQuery {
                     kind: Some(RefTarget::KIND_SESSION),
                     value: session_id.trim().to_owned(),
+                    match_mode: RefMatchMode::Exact,
                 }),
                 status_filter: StatusFilter::IncludeInactive,
                 associate_depth: 1,
@@ -188,15 +189,21 @@ pub fn read_resource_uri(
         if oid.contains(':') {
             matched_ids.extend(
                 store
-                    .scan_by_reference(Some(RefTarget::KIND_GIT_OBJECT), &oid, 30)
+                    .scan_by_reference_with_mode(
+                        Some(RefTarget::KIND_GIT_OBJECT),
+                        &oid,
+                        RefMatchMode::Prefix,
+                        30,
+                    )
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?,
             );
         } else {
             for kind_prefix in ["commit", "branch", "tag", "diff", "tree", "blob"] {
                 let ids = store
-                    .scan_by_reference(
+                    .scan_by_reference_with_mode(
                         Some(RefTarget::KIND_GIT_OBJECT),
                         &format!("{kind_prefix}:{oid}"),
+                        RefMatchMode::Prefix,
                         30,
                     )
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -207,6 +214,7 @@ pub fn read_resource_uri(
                 }
             }
         }
+        matched_ids.sort_by_key(|id| std::cmp::Reverse(*id));
         matched_ids.truncate(30);
         let memories = query
             .get_memories(&matched_ids, true, false, false, None, 1)

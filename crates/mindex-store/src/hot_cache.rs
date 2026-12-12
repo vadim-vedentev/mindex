@@ -5,12 +5,23 @@ use mindex_core::{
     RefTarget, fold_effective_state, hamming_distance,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use xxhash_rust::xxh3::xxh3_64;
 
 pub use mindex_core::tokenize_code_ident;
+
+/// Matching semantics for reference index queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefMatchMode {
+    Exact,
+    Prefix,
+    #[default]
+    Contains,
+}
 
 const MAX_RECENT_SIMHASH_PER_NS: usize = 64;
 const MAX_REF_PEERS_PER_KEY: usize = 128;
@@ -146,7 +157,7 @@ struct NodeEpistemic {
     state: EffectiveState,
 }
 
-/// Lock-free in-memory graph, O(1) epistemic state, bounded reference-bridge, and dedup cache.
+/// Concurrent in-memory graph, O(1) epistemic state, bounded reference-bridge, and dedup cache.
 pub struct HotGraphCache {
     nodes: DashMap<MemoryId, Arc<CompactNodeMeta>>,
     edges_out: DashMap<MemoryId, EdgeBucket>,
@@ -154,6 +165,7 @@ pub struct HotGraphCache {
     edge_count: AtomicU64,
     epistemic: DashMap<MemoryId, NodeEpistemic>,
     ref_peers: DashMap<(u8, String), RefPeerBucket>,
+    ref_lower_index: RwLock<BTreeMap<(u8, String), Vec<String>>>,
     dedup_exact: DashMap<(u64, u64), Vec<MemoryId>>,
     ns_recent_simhash: DashMap<Namespace, VecDeque<(MemoryId, u64)>>,
     ns_stats: DashMap<Namespace, NsStatsCounters>,
@@ -175,6 +187,7 @@ impl HotGraphCache {
             edge_count: AtomicU64::new(0),
             epistemic: DashMap::new(),
             ref_peers: DashMap::new(),
+            ref_lower_index: RwLock::new(BTreeMap::new()),
             dedup_exact: DashMap::new(),
             ns_recent_simhash: DashMap::new(),
             ns_stats: DashMap::new(),
@@ -265,10 +278,27 @@ impl HotGraphCache {
         simhash: u64,
         max_hamming: u32,
     ) -> Option<MemoryId> {
+        self.find_auto_duplicate_excluding(ns, content_hash, simhash, max_hamming, None)
+    }
+
+    /// Probes active memories in `namespace` while skipping IDs listed in `excluded`
+    /// (e.g., memories being superseded/retracted earlier inside the same atomic batch).
+    #[must_use]
+    pub fn find_auto_duplicate_excluding(
+        &self,
+        ns: &Namespace,
+        content_hash: u64,
+        simhash: u64,
+        max_hamming: u32,
+        excluded: Option<&HashSet<MemoryId>>,
+    ) -> Option<MemoryId> {
+        let is_eligible = |id: MemoryId| -> bool {
+            excluded.is_none_or(|ex| !ex.contains(&id)) && self.effective_state(id, None).is_live()
+        };
         let ns_hash = xxh3_64(ns.as_str().as_bytes());
         if let Some(existing_list) = self.dedup_exact.get(&(ns_hash, content_hash)) {
             for &id in existing_list.iter().rev() {
-                if self.effective_state(id, None).is_live() {
+                if is_eligible(id) {
                     return Some(id);
                 }
             }
@@ -278,9 +308,7 @@ impl HotGraphCache {
         }
         if let Some(recent) = self.ns_recent_simhash.get(ns) {
             for &(cand_id, cand_simhash) in recent.value().iter().rev() {
-                if hamming_distance(simhash, cand_simhash) <= max_hamming
-                    && self.effective_state(cand_id, None).is_live()
-                {
+                if hamming_distance(simhash, cand_simhash) <= max_hamming && is_eligible(cand_id) {
                     return Some(cand_id);
                 }
             }
@@ -290,7 +318,6 @@ impl HotGraphCache {
 
     /// Inserts a newly persisted (or recovered) `MemoryItem` into RAM indexes.
     pub fn insert_item(&self, item: &MemoryItem) {
-        let is_new = !self.nodes.contains_key(&item.id);
         let meta = Arc::new(CompactNodeMeta {
             id: item.id,
             created_at_ms: item.created_at_ms,
@@ -302,14 +329,26 @@ impl HotGraphCache {
             references: item.references.clone(),
             tags: item.tags.clone(),
         });
-        self.nodes.insert(item.id, meta);
+        let is_new = self.nodes.insert(item.id, meta).is_none();
 
         let initial_state = self.epistemic.entry(item.id).or_default().state.clone();
 
-        // Reference co-occurrence index (bounded newest peers per canonical ref key).
+        // Reference co-occurrence index (bounded newest peers per canonical ref key) + sorted lower index.
         for r in &item.references {
             let key = r.canonical_index_key();
-            self.ref_peers.entry(key).or_default().push(item.id);
+            let is_new_key = !self.ref_peers.contains_key(&key);
+            self.ref_peers.entry(key.clone()).or_default().push(item.id);
+            if is_new_key {
+                let lower = key.1.to_ascii_lowercase();
+                let mut idx = match self.ref_lower_index.write() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let list = idx.entry((key.0, lower)).or_default();
+                if !list.contains(&key.1) {
+                    list.push(key.1);
+                }
+            }
         }
 
         // Exact & SimHash dedup tracking.
@@ -431,18 +470,99 @@ impl HotGraphCache {
         needle_lower: &str,
         cap_peers: usize,
     ) -> Vec<(u8, String, Vec<MemoryId>, bool)> {
-        let mut out = Vec::new();
-        for entry in &self.ref_peers {
-            let (kind, canon) = entry.key();
-            if ref_kind.is_some_and(|k| k != *kind) {
-                continue;
+        self.matching_ref_keys_with_mode(ref_kind, needle_lower, RefMatchMode::Contains, cap_peers)
+    }
+
+    /// Matches canonical reference keys using the sorted lowercased `BTreeMap` index under
+    /// `Exact`, `Prefix` ($O(\log R + K)$), or `Contains` semantics without per-entry lowercasing.
+    #[must_use]
+    pub fn matching_ref_keys_with_mode(
+        &self,
+        ref_kind: Option<u8>,
+        needle_lower: &str,
+        mode: RefMatchMode,
+        cap_peers: usize,
+    ) -> Vec<(u8, String, Vec<MemoryId>, bool)> {
+        const ALL_KINDS: [u8; 5] = [
+            RefTarget::KIND_MEMORY,
+            RefTarget::KIND_GIT_OBJECT,
+            RefTarget::KIND_SESSION,
+            RefTarget::KIND_FILE_SPAN,
+            RefTarget::KIND_URI,
+        ];
+
+        let mut matched_keys: Vec<(u8, String)> = Vec::new();
+        {
+            let idx = match self.ref_lower_index.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let kinds: &[u8] = match ref_kind {
+                Some(ref k) => std::slice::from_ref(k),
+                None => &ALL_KINDS,
+            };
+
+            match mode {
+                RefMatchMode::Exact => {
+                    for &k in kinds {
+                        if let Some(canons) = idx.get(&(k, needle_lower.to_owned())) {
+                            for canon in canons {
+                                matched_keys.push((k, canon.clone()));
+                            }
+                        }
+                    }
+                }
+                RefMatchMode::Prefix => {
+                    for &k in kinds {
+                        let start = (k, needle_lower.to_owned());
+                        for ((entry_k, entry_lower), canons) in
+                            idx.range((Bound::Included(start), Bound::Unbounded))
+                        {
+                            if *entry_k != k || !entry_lower.starts_with(needle_lower) {
+                                break;
+                            }
+                            for canon in canons {
+                                matched_keys.push((*entry_k, canon.clone()));
+                            }
+                        }
+                    }
+                }
+                RefMatchMode::Contains => {
+                    if let Some(k) = ref_kind {
+                        let lo = (k, String::new());
+                        let hi = (k.saturating_add(1), String::new());
+                        let iter = if k < u8::MAX {
+                            idx.range((Bound::Included(lo), Bound::Excluded(hi)))
+                        } else {
+                            idx.range((Bound::Included(lo), Bound::Unbounded))
+                        };
+                        for ((entry_k, entry_lower), canons) in iter {
+                            if needle_lower.is_empty() || entry_lower.contains(needle_lower) {
+                                for canon in canons {
+                                    matched_keys.push((*entry_k, canon.clone()));
+                                }
+                            }
+                        }
+                    } else {
+                        for ((entry_k, entry_lower), canons) in idx.iter() {
+                            if needle_lower.is_empty() || entry_lower.contains(needle_lower) {
+                                for canon in canons {
+                                    matched_keys.push((*entry_k, canon.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            if !needle_lower.is_empty() && !canon.to_ascii_lowercase().contains(needle_lower) {
-                continue;
+        }
+
+        let mut out = Vec::with_capacity(matched_keys.len());
+        for (kind, canon) in matched_keys {
+            if let Some(bucket) = self.ref_peers.get(&(kind, canon.clone())) {
+                let peers: Vec<MemoryId> =
+                    bucket.ids.iter().rev().take(cap_peers).copied().collect();
+                out.push((kind, canon, peers, bucket.truncated));
             }
-            let bucket = entry.value();
-            let peers: Vec<MemoryId> = bucket.ids.iter().rev().take(cap_peers).copied().collect();
-            out.push((*kind, canon.clone(), peers, bucket.truncated));
         }
         out
     }

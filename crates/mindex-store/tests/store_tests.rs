@@ -1070,3 +1070,408 @@ async fn fts_micro_batch_flushes_on_fixed_deadline_under_trickle_writes()
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn concurrent_rebuild_produces_zero_duplicate_fts_docs_and_ref_match_modes()
+-> Result<(), Box<dyn Error>> {
+    use mindex_store::RefMatchMode;
+
+    let dir = TempDir::new()?;
+    let store = Arc::new(MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?);
+
+    for i in 0..15 {
+        store
+            .remember(MemoryDraft {
+                summary: Some(format!("Pre-rebuild seed #{i}")),
+                body: Some("zero_dup_rebuild_canary".to_owned()),
+                namespace: "rebuild/exact".to_owned(),
+                kind: MemoryKind::Observation,
+                tags: vec![],
+                references: vec![],
+                source: CaptureSource {
+                    agent: None,
+                    session_id: None,
+                    mode: CaptureMode::Explicit,
+                },
+                relations: vec![],
+            })
+            .await?;
+    }
+
+    let writer_store = Arc::clone(&store);
+    let writer = tokio::spawn(async move {
+        for i in 15..55 {
+            writer_store
+                .remember(MemoryDraft {
+                    summary: Some(format!("Concurrent write #{i}")),
+                    body: Some("zero_dup_rebuild_canary".to_owned()),
+                    namespace: "rebuild/exact".to_owned(),
+                    kind: MemoryKind::Observation,
+                    tags: vec![],
+                    references: vec![],
+                    source: CaptureSource {
+                        agent: None,
+                        session_id: None,
+                        mode: CaptureMode::Explicit,
+                    },
+                    relations: vec![],
+                })
+                .await?;
+        }
+        Ok::<(), StoreError>(())
+    });
+
+    let _ = store.rebuild_fts().await?;
+    let _ = store.rebuild_fts().await?;
+    writer.await??;
+    store.flush().await?;
+
+    assert_eq!(store.stats().total_memories, 55);
+    assert_eq!(
+        store.fts_num_docs(),
+        55,
+        "expected zero duplicate Tantivy documents after concurrent rebuilds"
+    );
+
+    // Exact vs Prefix vs Contains reference matching via sorted BTreeMap index.
+    let explicit = CaptureSource {
+        agent: None,
+        session_id: None,
+        mode: CaptureMode::Explicit,
+    };
+    let s1 = store
+        .remember(MemoryDraft {
+            summary: Some("Session s1 note".to_owned()),
+            body: None,
+            namespace: "refs/mode".to_owned(),
+            kind: MemoryKind::Fact,
+            tags: vec![],
+            references: vec![
+                RefTarget::Session {
+                    agent: None,
+                    session_id: "s1".to_owned(),
+                    step: None,
+                },
+                RefTarget::GitObject {
+                    repo: None,
+                    kind: GitObjKind::Commit,
+                    oid: "deadbeef01".to_owned(),
+                    path: None,
+                },
+            ],
+            source: explicit.clone(),
+            relations: vec![],
+        })
+        .await?;
+    let s10 = store
+        .remember(MemoryDraft {
+            summary: Some("Session s10 note".to_owned()),
+            body: None,
+            namespace: "refs/mode".to_owned(),
+            kind: MemoryKind::Fact,
+            tags: vec![],
+            references: vec![
+                RefTarget::Session {
+                    agent: None,
+                    session_id: "s10".to_owned(),
+                    step: None,
+                },
+                RefTarget::GitObject {
+                    repo: None,
+                    kind: GitObjKind::Branch,
+                    oid: "deadbeef02".to_owned(),
+                    path: None,
+                },
+            ],
+            source: explicit,
+            relations: vec![],
+        })
+        .await?;
+
+    assert_eq!(
+        store.scan_by_reference_with_mode(
+            Some(RefTarget::KIND_SESSION),
+            "s1",
+            RefMatchMode::Exact,
+            10
+        )?,
+        vec![s1.item.id]
+    );
+    assert_eq!(
+        store.scan_by_reference_with_mode(
+            Some(RefTarget::KIND_GIT_OBJECT),
+            "commit:dead",
+            RefMatchMode::Prefix,
+            10
+        )?,
+        vec![s1.item.id]
+    );
+    let contains = store.scan_by_reference_with_mode(
+        Some(RefTarget::KIND_GIT_OBJECT),
+        "deadbeef",
+        RefMatchMode::Contains,
+        10,
+    )?;
+    assert_eq!(contains.len(), 2);
+    assert!(contains.contains(&s1.item.id) && contains.contains(&s10.item.id));
+
+    // Single-pass import_jsonl deduplicates repeated IDs appearing within the same file.
+    let export_path = dir.path().join("dup_import.jsonl");
+    let _ = store.export_jsonl(&export_path)?;
+    let raw = std::fs::read_to_string(&export_path)?;
+    std::fs::write(&export_path, format!("{raw}{raw}"))?;
+    store.close().await?;
+
+    let dir2 = TempDir::new()?;
+    let store2 = MemoryStore::open(StoreConfig::new(dir2.path().to_path_buf())).await?;
+    let (m_count, e_count) = store2.import_jsonl(&export_path).await?;
+    assert_eq!((m_count, e_count), (57, 0));
+    assert_eq!(store2.stats().total_memories, 57);
+    assert_eq!(store2.fts_num_docs(), 57);
+    store2.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remember_batch_respects_intra_inactive_and_mock_kv_backend_seam()
+-> Result<(), Box<dyn Error>> {
+    use mindex_store::backend::{
+        BoxFuture, Durability, KvBackend, KvIterator, KvReadTx, KvWriteTx,
+    };
+    use std::borrow::Cow;
+    use std::collections::BTreeMap;
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone, Default)]
+    struct MockKvBackend {
+        data: Arc<RwLock<BTreeMap<Vec<u8>, Vec<u8>>>>,
+        fail_commits: Arc<AtomicBool>,
+    }
+
+    struct MockIter {
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        idx: Option<usize>,
+    }
+
+    impl KvIterator for MockIter {
+        fn valid(&self) -> bool {
+            self.idx.is_some_and(|i| i < self.entries.len())
+        }
+        fn seek_first(&mut self) -> Result<bool, StoreError> {
+            self.idx = (!self.entries.is_empty()).then_some(0);
+            Ok(self.valid())
+        }
+        fn seek_last(&mut self) -> Result<bool, StoreError> {
+            self.idx = self.entries.len().checked_sub(1);
+            Ok(self.valid())
+        }
+        fn next(&mut self) -> Result<bool, StoreError> {
+            if let Some(i) = self.idx {
+                self.idx = (i + 1 < self.entries.len()).then_some(i + 1);
+            }
+            Ok(self.valid())
+        }
+        fn prev(&mut self) -> Result<bool, StoreError> {
+            if let Some(i) = self.idx {
+                self.idx = i.checked_sub(1);
+            }
+            Ok(self.valid())
+        }
+        fn key(&self) -> &[u8] {
+            self.idx.map_or(&[], |i| self.entries[i].0.as_slice())
+        }
+        fn value_ref(&self) -> Result<Cow<'_, [u8]>, StoreError> {
+            Ok(Cow::Borrowed(
+                self.idx.map_or(&[], |i| self.entries[i].1.as_slice()),
+            ))
+        }
+    }
+
+    struct MockReadTx {
+        snap: BTreeMap<Vec<u8>, Vec<u8>>,
+    }
+
+    impl KvReadTx for MockReadTx {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(self.snap.get(key).cloned())
+        }
+        fn range(&self, start: &[u8], end: &[u8]) -> Result<Box<dyn KvIterator + '_>, StoreError> {
+            let entries = self
+                .snap
+                .range(start.to_vec()..end.to_vec())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            Ok(Box::new(MockIter { entries, idx: None }))
+        }
+        fn scan_from(&self, start: &[u8]) -> Result<Box<dyn KvIterator + '_>, StoreError> {
+            let entries = self
+                .snap
+                .range(start.to_vec()..)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            Ok(Box::new(MockIter { entries, idx: None }))
+        }
+    }
+
+    struct MockWriteTx {
+        backend: MockKvBackend,
+        ops: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    }
+
+    impl KvWriteTx for MockWriteTx {
+        fn set(&mut self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+            self.ops.push((key.to_vec(), Some(value.to_vec())));
+            Ok(())
+        }
+        fn delete(&mut self, key: &[u8]) -> Result<(), StoreError> {
+            self.ops.push((key.to_vec(), None));
+            Ok(())
+        }
+        fn commit(self) -> BoxFuture<'static, Result<(), StoreError>> {
+            Box::pin(async move {
+                if self.backend.fail_commits.load(Ordering::Acquire) {
+                    return Err(StoreError::Backend("injected commit failure".to_owned()));
+                }
+                let mut guard = self
+                    .backend
+                    .data
+                    .write()
+                    .map_err(|_| StoreError::Backend("poisoned mock lock".to_owned()))?;
+                for (k, v) in self.ops {
+                    match v {
+                        Some(val) => {
+                            guard.insert(k, val);
+                        }
+                        None => {
+                            guard.remove(&k);
+                        }
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    impl KvBackend for MockKvBackend {
+        type ReadTx<'a> = MockReadTx;
+        type WriteTx = MockWriteTx;
+
+        fn begin_read(&self) -> Result<Self::ReadTx<'_>, StoreError> {
+            let guard = self
+                .data
+                .read()
+                .map_err(|_| StoreError::Backend("poisoned mock lock".to_owned()))?;
+            Ok(MockReadTx {
+                snap: guard.clone(),
+            })
+        }
+        fn begin_write(&self, _durability: Durability) -> Result<Self::WriteTx, StoreError> {
+            Ok(MockWriteTx {
+                backend: self.clone(),
+                ops: Vec::new(),
+            })
+        }
+        fn flush_wal(&self, _sync: bool) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn close(&self) -> BoxFuture<'_, Result<(), StoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let mock = MockKvBackend::default();
+    let store =
+        MemoryStore::open_with_backend(StoreConfig::new(dir.path().to_path_buf()), mock.clone())
+            .await?;
+
+    // Persist an initial active item.
+    let first = store
+        .remember(MemoryDraft {
+            summary: Some("Initial active claim to supersede".to_owned()),
+            body: Some("Original claim payload".to_owned()),
+            namespace: "mock/batch".to_owned(),
+            kind: MemoryKind::Fact,
+            tags: vec![],
+            references: vec![],
+            source: CaptureSource {
+                agent: None,
+                session_id: None,
+                mode: CaptureMode::Auto,
+            },
+            relations: vec![],
+        })
+        .await?;
+
+    // Single batch: draft 1 supersedes `first`, draft 2 re-introduces identical content in Auto mode.
+    // Because `first` is superseded in the same batch (`intra_inactive`), draft 2 must NOT dedup
+    // against `first`.
+    let batch_res = store
+        .remember_batch(vec![
+            MemoryDraft {
+                summary: Some("Replacement policy note".to_owned()),
+                body: Some("Supersedes original claim".to_owned()),
+                namespace: "mock/batch".to_owned(),
+                kind: MemoryKind::Decision,
+                tags: vec![],
+                references: vec![],
+                source: CaptureSource {
+                    agent: None,
+                    session_id: None,
+                    mode: CaptureMode::Explicit,
+                },
+                relations: vec![RelationDraft {
+                    target_id: first.item.id,
+                    kind: EdgeKind::Supersedes,
+                    rationale: Some("replaced".to_owned()),
+                }],
+            },
+            MemoryDraft {
+                summary: Some("Initial active claim to supersede".to_owned()),
+                body: Some("Original claim payload".to_owned()),
+                namespace: "mock/batch".to_owned(),
+                kind: MemoryKind::Fact,
+                tags: vec![],
+                references: vec![],
+                source: CaptureSource {
+                    agent: None,
+                    session_id: None,
+                    mode: CaptureMode::Auto,
+                },
+                relations: vec![],
+            },
+        ])
+        .await?;
+    assert!(batch_res[0].deduplicated_of.is_none());
+    assert!(
+        batch_res[1].deduplicated_of.is_none(),
+        "draft re-introducing content superseded earlier in the same batch must persist"
+    );
+    assert_eq!(store.stats().total_memories, 3);
+
+    // Fault-injected commit failure leaves HotGraphCache unchanged and surfaces StoreError::Backend.
+    mock.fail_commits.store(true, Ordering::Release);
+    let err = store
+        .remember(MemoryDraft {
+            summary: Some("Should fail commit cleanly".to_owned()),
+            body: None,
+            namespace: "mock/batch".to_owned(),
+            kind: MemoryKind::Observation,
+            tags: vec![],
+            references: vec![],
+            source: CaptureSource {
+                agent: None,
+                session_id: None,
+                mode: CaptureMode::Explicit,
+            },
+            relations: vec![],
+        })
+        .await;
+    std::assert_matches!(err, Err(StoreError::Backend(_)));
+    assert_eq!(store.stats().total_memories, 3);
+
+    mock.fail_commits.store(false, Ordering::Release);
+    store.close().await?;
+    Ok(())
+}

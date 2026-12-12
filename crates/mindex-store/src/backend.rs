@@ -4,7 +4,24 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use surrealkv::{Durability, LSMIterator, Mode, Transaction, Tree, TreeBuilder};
+use surrealkv::{LSMIterator, Mode, Transaction, Tree, TreeBuilder};
+
+/// Backend-agnostic WAL durability mode for write transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Durability {
+    #[default]
+    Eventual,
+    Immediate,
+}
+
+impl From<Durability> for surrealkv::Durability {
+    fn from(value: Durability) -> Self {
+        match value {
+            Durability::Eventual => Self::Eventual,
+            Durability::Immediate => Self::Immediate,
+        }
+    }
+}
 
 /// Heap-allocated future alias for object-safe/backend-abstract async operations.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -149,7 +166,7 @@ impl KvBackend for SurrealKvBackend {
 
     fn begin_write(&self, durability: Durability) -> Result<Self::WriteTx, StoreError> {
         let mut tx = self.tree.begin_with_mode(Mode::WriteOnly)?;
-        tx.set_durability(durability);
+        tx.set_durability(durability.into());
         Ok(SurrealKvWriteTx { tx })
     }
 

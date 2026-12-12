@@ -3,8 +3,8 @@ use mindex_core::{
     Namespace, RefTarget, RelationDraft,
 };
 use mindex_query::{
-    ContextRequest, DetailLevel, MemoryQuery, QueryEngine, QueryError, RefQuery, StatusFilter,
-    parse_date_bound,
+    ContextRequest, DetailLevel, MemoryQuery, QueryEngine, QueryError, RefMatchMode, RefQuery,
+    StatusFilter, parse_date_bound,
 };
 use mindex_store::{MemoryStore, StoreConfig};
 use std::error::Error;
@@ -234,6 +234,7 @@ async fn supersession_resolution_time_travel_and_token_budget() -> Result<(), Bo
         reference: Some(RefQuery {
             kind: None,
             value: "c0ffee".to_owned(),
+            match_mode: RefMatchMode::Contains,
         }),
         status_filter: StatusFilter::IncludeInactive,
         ..MemoryQuery::default()
@@ -361,6 +362,7 @@ async fn lexical_reference_conjunction_tag_pushdown_and_seed_filter_enforcement(
         reference: Some(RefQuery {
             kind: Some(RefTarget::KIND_FILE_SPAN),
             value: "src/db.rs".to_owned(),
+            match_mode: RefMatchMode::Contains,
         }),
         associate_depth: 0,
         limit: 10,
@@ -635,6 +637,7 @@ async fn query_with_reference_overflow_scores_tags_and_refs_via_boosts()
         reference: Some(RefQuery {
             kind: Some(RefTarget::KIND_FILE_SPAN),
             value: "src/canary_overflow.rs".to_owned(),
+            match_mode: RefMatchMode::Contains,
         }),
         namespace: Some(Namespace::parse("overflow")?),
         associate_depth: 0,
@@ -778,6 +781,7 @@ async fn as_of_pushdown_prevents_newer_starvation_and_normalizes_file_ref_filter
         reference: Some(RefQuery {
             kind: Some(RefTarget::KIND_FILE_SPAN),
             value: "./src/../src/db.rs".to_owned(),
+            match_mode: RefMatchMode::Contains,
         }),
         tags: vec!["   ".to_owned(), "sql".to_owned()],
         associate_depth: 1,
@@ -793,6 +797,137 @@ async fn as_of_pushdown_prevents_newer_starvation_and_normalizes_file_ref_filter
             .any(|h| h.card.id == future_neighbor.item.id),
         "neighbor without requested FileSpan reference must be filtered out"
     );
+
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_bundle_exact_ref_isolation_and_chunked_full_detail_fetch()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = Arc::new(MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?);
+    let engine = QueryEngine::new(Arc::clone(&store));
+    let explicit = CaptureSource {
+        agent: None,
+        session_id: None,
+        mode: CaptureMode::Explicit,
+    };
+
+    // Exact session/branch/file items vs substring-colliding items (`s1` vs `s10`, `main` vs `maintenance`, `src/lib.rs` vs `other/src/lib.rs.bak`).
+    let exact_hit = store
+        .remember(MemoryDraft {
+            summary: Some("Exact session/branch/file target".to_owned()),
+            body: Some("Exact match body".to_owned()),
+            namespace: "ctx/exact".to_owned(),
+            kind: MemoryKind::Decision,
+            tags: vec![],
+            references: vec![
+                RefTarget::Session {
+                    agent: None,
+                    session_id: "s1".to_owned(),
+                    step: None,
+                },
+                RefTarget::GitObject {
+                    repo: None,
+                    kind: GitObjKind::Branch,
+                    oid: "main".to_owned(),
+                    path: None,
+                },
+                RefTarget::FileSpan {
+                    path: "src/lib.rs".to_owned(),
+                    line_start: Some(1),
+                    line_end: Some(10),
+                },
+            ],
+            source: explicit.clone(),
+            relations: vec![],
+        })
+        .await?;
+
+    let colliding_hit = store
+        .remember(MemoryDraft {
+            summary: Some("Substring-colliding distractor".to_owned()),
+            body: Some("Must NOT match exact context bundle probes".to_owned()),
+            namespace: "ctx/other".to_owned(),
+            kind: MemoryKind::Decision,
+            tags: vec![],
+            references: vec![
+                RefTarget::Session {
+                    agent: None,
+                    session_id: "s10".to_owned(),
+                    step: None,
+                },
+                RefTarget::GitObject {
+                    repo: None,
+                    kind: GitObjKind::Branch,
+                    oid: "maintenance".to_owned(),
+                    path: None,
+                },
+                RefTarget::FileSpan {
+                    path: "other/src/lib.rs.bak".to_owned(),
+                    line_start: Some(1),
+                    line_end: Some(10),
+                },
+            ],
+            source: explicit.clone(),
+            relations: vec![],
+        })
+        .await?;
+
+    let ctx = engine.context_bundle(ContextRequest {
+        namespace: None,
+        session_id: Some("s1".to_owned()),
+        git_branch: Some("main".to_owned()),
+        active_files: vec!["src/lib.rs".to_owned()],
+        task_hint: None,
+        max_tokens: 1800,
+    })?;
+    let ctx_ids: Vec<_> = ctx.hits.iter().map(|h| h.card.id).collect();
+    assert_eq!(ctx_ids, vec![exact_hit.item.id]);
+    assert!(!ctx_ids.contains(&colliding_hit.item.id));
+
+    // Seed 20 items to span multiple FULL_FETCH_CHUNK=8 batches for DetailLevel::Full.
+    for i in 0..20 {
+        store
+            .remember(MemoryDraft {
+                summary: Some(format!("Chunked full fetch entry #{i}")),
+                body: Some(format!(
+                    "Body detail for chunked fetch #{i}: {}",
+                    "z".repeat(120)
+                )),
+                namespace: "chunk/full".to_owned(),
+                kind: MemoryKind::Fact,
+                tags: vec![],
+                references: vec![],
+                source: explicit.clone(),
+                relations: vec![],
+            })
+            .await?;
+    }
+
+    let all_full = engine.query(MemoryQuery {
+        namespace: Some(Namespace::parse("chunk/full")?),
+        detail: DetailLevel::Full,
+        associate_depth: 0,
+        limit: 20,
+        max_tokens: None,
+        ..MemoryQuery::default()
+    })?;
+    assert_eq!(all_full.hits.len(), 20);
+    assert!(all_full.hits.iter().all(|h| h.card.body.is_some()));
+
+    let budgeted_full = engine.query(MemoryQuery {
+        namespace: Some(Namespace::parse("chunk/full")?),
+        detail: DetailLevel::Full,
+        associate_depth: 0,
+        limit: 20,
+        max_tokens: Some(300),
+        ..MemoryQuery::default()
+    })?;
+    assert!(budgeted_full.truncated);
+    assert!(budgeted_full.hits.len() < 8);
+    assert!(budgeted_full.hits.iter().all(|h| h.card.body.is_some()));
 
     store.close().await?;
     Ok(())

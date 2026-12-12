@@ -3,6 +3,7 @@ use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use mindex_core::{
     EdgeAssertion, EffectiveState, MemoryCard, MemoryId, MemoryItem, MemoryKind, Namespace,
 };
+use mindex_store::RefMatchMode;
 use serde::{Deserialize, Serialize};
 
 /// Filter governing which `EffectiveState` variants appear in query results.
@@ -33,6 +34,8 @@ pub enum DetailLevel {
 pub struct RefQuery {
     pub kind: Option<u8>,
     pub value: String,
+    #[serde(default)]
+    pub match_mode: RefMatchMode,
 }
 
 /// Unified associative & filtered query request.

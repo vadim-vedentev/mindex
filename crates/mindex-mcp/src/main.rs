@@ -5,7 +5,8 @@ use clap::{Parser, Subcommand};
 use mindex_core::Namespace;
 use mindex_mcp::DEFAULT_HTTP_ADDR;
 use mindex_mcp::broker::{
-    call_tool_over_uds, run_http_leader, run_stdio_auto_broker, try_acquire_leader_lock,
+    call_tool_over_uds, call_tools_over_uds, run_http_leader, run_stdio_auto_broker,
+    try_acquire_leader_lock,
 };
 use mindex_query::{DetailLevel, MemoryQuery, QueryEngine, StatusFilter};
 use mindex_store::{MemoryStore, StoreConfig};
@@ -77,8 +78,7 @@ fn resolve_data_dir(explicit: Option<PathBuf>, local: bool) -> PathBuf {
         .join("mindex")
 }
 
-async fn call_uds_checked(data_dir: &Path, tool_name: &str, arguments: Value) -> Result<Value> {
-    let res = call_tool_over_uds(data_dir, tool_name, arguments).await?;
+fn check_tool_result(tool_name: &str, res: Value) -> Result<Value> {
     if res.get("isError").and_then(Value::as_bool) == Some(true) {
         let msg = res["structuredContent"]["message"]
             .as_str()
@@ -87,6 +87,11 @@ async fn call_uds_checked(data_dir: &Path, tool_name: &str, arguments: Value) ->
         return Err(anyhow::anyhow!("MCP tool {tool_name} failed: {msg}"));
     }
     Ok(res)
+}
+
+async fn call_uds_checked(data_dir: &Path, tool_name: &str, arguments: Value) -> Result<Value> {
+    let res = call_tool_over_uds(data_dir, tool_name, arguments).await?;
+    check_tool_result(tool_name, res)
 }
 
 async fn run_inspect(
@@ -117,52 +122,72 @@ async fn run_inspect(
         return Ok(());
     }
 
-    let payload: Value = if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
-        let store =
-            std::sync::Arc::new(MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?);
-        let query = QueryEngine::new(std::sync::Arc::clone(&store));
-        let parsed_ns = prefix.map(Namespace::parse).transpose()?;
-        let stats = store.stats();
-        let namespaces = store.namespace_stats(parsed_ns.as_ref());
-        let recent = query.query(MemoryQuery {
-            namespace: parsed_ns,
-            include_sub_namespaces: true,
-            status_filter: StatusFilter::ActiveOnly,
-            associate_depth: 0,
-            detail: DetailLevel::Cards,
-            limit: limit.clamp(1, 50),
-            max_tokens: None,
-            ..Default::default()
-        })?;
-        store.close().await?;
-        drop(lease);
-        json!({
-            "exists": true,
-            "stats": stats,
-            "namespaces": namespaces,
-            "recent": recent.hits,
-        })
-    } else {
-        let stats =
-            call_uds_checked(data_dir, "memory_maintain", json!({ "action": "stats" })).await?;
-        let namespaces =
-            call_uds_checked(data_dir, "memory_namespaces", json!({ "prefix": prefix })).await?;
-        let recent = call_uds_checked(
-            data_dir,
-            "memory_query",
-            json!({
-                "namespace": prefix,
-                "associate_depth": 0,
-                "limit": limit.clamp(1, 50),
-            }),
-        )
-        .await?;
-        json!({
-            "exists": true,
-            "stats": stats["structuredContent"],
-            "namespaces": namespaces["structuredContent"]["namespaces"],
-            "recent": recent["structuredContent"]["hits"],
-        })
+    let mut last_err: Option<anyhow::Error> = None;
+    let payload: Value = 'resolve: {
+        for _ in 0..3 {
+            if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
+                let store = std::sync::Arc::new(
+                    MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?,
+                );
+                let query = QueryEngine::new(std::sync::Arc::clone(&store));
+                let parsed_ns = prefix.map(Namespace::parse).transpose()?;
+                let stats = store.stats();
+                let namespaces = store.namespace_stats(parsed_ns.as_ref());
+                let recent = query.query(MemoryQuery {
+                    namespace: parsed_ns,
+                    include_sub_namespaces: true,
+                    status_filter: StatusFilter::ActiveOnly,
+                    associate_depth: 0,
+                    detail: DetailLevel::Cards,
+                    limit: limit.clamp(1, 50),
+                    max_tokens: None,
+                    ..Default::default()
+                })?;
+                store.close().await?;
+                drop(lease);
+                break 'resolve json!({
+                    "exists": true,
+                    "stats": stats,
+                    "namespaces": namespaces,
+                    "recent": recent.hits,
+                });
+            }
+
+            let calls = [
+                ("memory_maintain", json!({ "action": "stats" })),
+                ("memory_namespaces", json!({ "prefix": prefix })),
+                (
+                    "memory_query",
+                    json!({
+                        "namespace": prefix,
+                        "associate_depth": 0,
+                        "limit": limit.clamp(1, 50),
+                        "max_tokens": 200_000,
+                    }),
+                ),
+            ];
+            match call_tools_over_uds(data_dir, &calls).await {
+                Ok(mut responses) if responses.len() == 3 => {
+                    let recent = check_tool_result("memory_query", responses.remove(2))?;
+                    let namespaces = check_tool_result("memory_namespaces", responses.remove(1))?;
+                    let stats = check_tool_result("memory_maintain", responses.remove(0))?;
+                    break 'resolve json!({
+                        "exists": true,
+                        "stats": stats["structuredContent"],
+                        "namespaces": namespaces["structuredContent"]["namespaces"],
+                        "recent": recent["structuredContent"]["hits"],
+                    });
+                }
+                Ok(_) => {
+                    last_err = Some(anyhow::anyhow!("unexpected UDS response count for inspect"));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        return Err(last_err
+            .unwrap_or_else(|| anyhow::anyhow!("failed to inspect store via leader or UDS")));
     };
 
     if as_json {
@@ -204,18 +229,28 @@ where
     F: FnOnce(std::sync::Arc<MemoryStore>) -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
 {
-    if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
-        let store =
-            std::sync::Arc::new(MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?);
-        let res = direct(std::sync::Arc::clone(&store)).await;
-        let close_res = store.close().await;
-        drop(lease);
-        close_res?;
-        res
-    } else {
-        let res = call_uds_checked(data_dir, uds_tool, uds_args).await?;
-        Ok(res["structuredContent"].clone())
+    let mut direct_opt = Some(direct);
+    let mut last_err: Option<anyhow::Error> = None;
+    for _ in 0..3 {
+        if let Some((lease, _)) = try_acquire_leader_lock(data_dir)? {
+            let Some(direct_fn) = direct_opt.take() else {
+                return Err(anyhow::anyhow!("internal CLI dispatch error"));
+            };
+            let store = std::sync::Arc::new(
+                MemoryStore::open(StoreConfig::new(data_dir.to_path_buf())).await?,
+            );
+            let res = direct_fn(std::sync::Arc::clone(&store)).await;
+            let close_res = store.close().await;
+            drop(lease);
+            close_res?;
+            return res;
+        }
+        match call_uds_checked(data_dir, uds_tool, uds_args.clone()).await {
+            Ok(res) => return Ok(res["structuredContent"].clone()),
+            Err(err) => last_err = Some(err),
+        }
     }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to run {uds_tool} via leader or UDS")))
 }
 
 async fn run_export(data_dir: &Path, path: &Path) -> Result<()> {

@@ -9,7 +9,7 @@ use mindex_core::{
     MemoryCard, MemoryId, MemoryItem, MemoryKind, RefTarget, estimate_tokens, normalize_posix_path,
     tokenize_code_ident,
 };
-use mindex_store::{CompactNodeMeta, MemoryStore};
+use mindex_store::{CompactNodeMeta, KvBackend, MemoryStore, RefMatchMode, SurrealKvBackend};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
@@ -20,6 +20,7 @@ const MIN_ACTIVATION: f32 = 0.05;
 const MAX_EDGE_FANOUT: usize = 32;
 const MAX_REF_PEERS_PER_REF: usize = 8;
 const MAX_SUPERSESSION_HOPS: usize = 16;
+const FULL_FETCH_CHUNK: usize = 8;
 
 #[derive(Default)]
 struct CandidateSignal {
@@ -31,18 +32,18 @@ struct CandidateSignal {
 }
 
 /// Associative query planner executing wait-free / MVCC read operations against `MemoryStore`.
-pub struct QueryEngine {
-    store: Arc<MemoryStore>,
+pub struct QueryEngine<B: KvBackend = SurrealKvBackend> {
+    store: Arc<MemoryStore<B>>,
 }
 
-impl QueryEngine {
+impl<B: KvBackend> QueryEngine<B> {
     #[must_use]
-    pub fn new(store: Arc<MemoryStore>) -> Self {
+    pub fn new(store: Arc<MemoryStore<B>>) -> Self {
         Self { store }
     }
 
     #[must_use]
-    pub fn store(&self) -> &Arc<MemoryStore> {
+    pub fn store(&self) -> &Arc<MemoryStore<B>> {
         &self.store
     }
 
@@ -114,9 +115,12 @@ impl QueryEngine {
             }
         } else if has_lexical && let Some(ref ref_q) = q.reference {
             let ref_val = normalize_ref_query_value(ref_q);
-            let ref_ids =
-                self.store
-                    .scan_by_reference(ref_q.kind, &ref_val, (seed_cap * 16).max(1000))?;
+            let ref_ids = self.store.scan_by_reference_with_mode(
+                ref_q.kind,
+                &ref_val,
+                ref_q.match_mode,
+                (seed_cap * 16).max(1000),
+            )?;
             let ref_set: HashSet<MemoryId> = ref_ids.iter().copied().collect();
             signals.retain(|id, _| q.seed_id == Some(*id) || ref_set.contains(id));
 
@@ -227,35 +231,52 @@ impl QueryEngine {
             });
         }
 
-        let candidate_page: Vec<MemoryId> = match q.detail {
-            DetailLevel::Cards => Vec::new(),
-            DetailLevel::Hybrid => ranked.iter().take(3).map(|(id, _, _)| *id).collect(),
-            DetailLevel::Full => ranked.iter().take(limit).map(|(id, _, _)| *id).collect(),
+        let hybrid_ids: Vec<MemoryId> = match q.detail {
+            DetailLevel::Hybrid => ranked
+                .iter()
+                .take(3.min(limit))
+                .map(|(id, _, _)| *id)
+                .collect(),
+            DetailLevel::Cards | DetailLevel::Full => Vec::new(),
         };
 
-        let item_map: HashMap<MemoryId, MemoryItem> = if candidate_page.is_empty() {
+        let mut item_map: HashMap<MemoryId, MemoryItem> = if hybrid_ids.is_empty() {
             HashMap::new()
         } else {
             self.store
-                .get_many(&candidate_page)?
+                .get_many(&hybrid_ids)?
                 .into_iter()
                 .map(|(item, _)| (item.id, item))
                 .collect()
         };
+        let mut edge_map: HashMap<MemoryId, Vec<EdgeAssertion>> = HashMap::new();
+        let mut full_fetched_up_to = 0_usize;
 
-        let edge_map: HashMap<MemoryId, Vec<EdgeAssertion>> =
-            if matches!(q.detail, DetailLevel::Full) && !candidate_page.is_empty() {
-                self.store.get_edge_details_many(&candidate_page)?
-            } else {
-                HashMap::new()
-            };
-
-        for (rank_idx, (id, score, sig)) in ranked.into_iter().enumerate() {
+        for rank_idx in 0..ranked.len() {
             if hits.len() >= limit {
                 truncated = true;
                 break;
             }
 
+            if matches!(q.detail, DetailLevel::Full) && rank_idx >= full_fetched_up_to {
+                let remaining_slots = limit.saturating_sub(hits.len());
+                let chunk_len = remaining_slots.clamp(1, FULL_FETCH_CHUNK);
+                let end = (rank_idx + chunk_len).min(ranked.len());
+                let chunk_ids: Vec<MemoryId> = ranked[rank_idx..end]
+                    .iter()
+                    .map(|(cid, _, _)| *cid)
+                    .collect();
+                item_map = self
+                    .store
+                    .get_many(&chunk_ids)?
+                    .into_iter()
+                    .map(|(item, _)| (item.id, item))
+                    .collect();
+                edge_map = self.store.get_edge_details_many(&chunk_ids)?;
+                full_fetched_up_to = end;
+            }
+
+            let (id, score, ref mut sig) = ranked[rank_idx];
             let card = match q.detail {
                 DetailLevel::Cards => {
                     let Some(c) = self.store.card(id, q.as_of_ms) else {
@@ -310,8 +331,8 @@ impl QueryEngine {
                 score,
                 bm25_score: sig.bm25_raw,
                 activation_score: sig.activation,
-                association_reasons: sig.reasons,
-                supersedes_matched: sig.supersedes_matched,
+                association_reasons: std::mem::take(&mut sig.reasons),
+                supersedes_matched: std::mem::take(&mut sig.supersedes_matched),
             });
         }
 
@@ -449,13 +470,15 @@ impl QueryEngine {
             }
         }
 
-        // 2. Active files references (prioritizes pitfalls & decisions touching edited files inside namespace scope)
+        // 2. Active files references (exact normalized path match inside namespace scope)
         for file_path in &req.active_files {
             let norm = mindex_core::normalize_posix_path(file_path);
-            for id in self
-                .store
-                .scan_by_reference(Some(RefTarget::KIND_FILE_SPAN), &norm, 12)?
-            {
+            for id in self.store.scan_by_reference_with_mode(
+                Some(RefTarget::KIND_FILE_SPAN),
+                &norm,
+                RefMatchMode::Exact,
+                12,
+            )? {
                 let head = self.walk_supersedes_head(id, None);
                 if self.accept_context_candidate(head, req_ns) {
                     let bonus = 0.85 + self.verified_bonus(head);
@@ -469,15 +492,17 @@ impl QueryEngine {
             }
         }
 
-        // 3. Branch reference
+        // 3. Branch reference (exact match prevents `main` matching `maintenance`)
         if let Some(ref branch) = req.git_branch
             && !branch.trim().is_empty()
         {
             let key = format!("branch:{}", branch.trim().to_ascii_lowercase());
-            for id in self
-                .store
-                .scan_by_reference(Some(RefTarget::KIND_GIT_OBJECT), &key, 8)?
-            {
+            for id in self.store.scan_by_reference_with_mode(
+                Some(RefTarget::KIND_GIT_OBJECT),
+                &key,
+                RefMatchMode::Exact,
+                8,
+            )? {
                 let head = self.walk_supersedes_head(id, None);
                 if self.accept_context_candidate(head, req_ns) {
                     let bonus = 0.75 + self.verified_bonus(head);
@@ -531,12 +556,14 @@ impl QueryEngine {
             }
         }
 
-        // 5. Recent session memories if session_id supplied
+        // 5. Recent session memories if session_id supplied (exact match prevents `s1` matching `s10`)
         if let Some(ref sid) = req.session_id {
-            for id in self
-                .store
-                .scan_by_reference(Some(RefTarget::KIND_SESSION), sid, 12)?
-            {
+            for id in self.store.scan_by_reference_with_mode(
+                Some(RefTarget::KIND_SESSION),
+                sid,
+                RefMatchMode::Exact,
+                12,
+            )? {
                 let head = self.walk_supersedes_head(id, None);
                 if self.accept_context_candidate(head, req_ns) {
                     let bonus = 0.60 + self.verified_bonus(head);
@@ -650,7 +677,12 @@ impl QueryEngine {
 
         if let Some(ref ref_q) = q.reference {
             let ref_val = normalize_ref_query_value(ref_q);
-            let ids = self.store.scan_by_reference(ref_q.kind, &ref_val, probe)?;
+            let ids = self.store.scan_by_reference_with_mode(
+                ref_q.kind,
+                &ref_val,
+                ref_q.match_mode,
+                probe,
+            )?;
             let _ = push_filtered(ids);
             return Ok(out);
         }
@@ -809,7 +841,7 @@ impl QueryEngine {
             let ref_val = normalize_ref_query_value(ref_q);
             Some(
                 self.store
-                    .scan_by_reference(ref_q.kind, &ref_val, 1000)?
+                    .scan_by_reference_with_mode(ref_q.kind, &ref_val, ref_q.match_mode, 1000)?
                     .into_iter()
                     .collect(),
             )

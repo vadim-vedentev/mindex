@@ -85,12 +85,12 @@ http://127.0.0.1:8742/mcp
 
 ## Benchmark Results
 
-Measured via `cargo run -p mindex-mcp --example bench --release --offline` (`CaptureMode::Explicit` persisted writes on 1,000-node corpus):
+Measured via `cargo run -p mindex-mcp --example bench --release --offline` (`rustc 1.100.1`, `2026-12-12`, `CaptureMode::Explicit` persisted writes on 1,000-node corpus):
 
 | Workload | Concurrency | Throughput | Latency (`p50` / `p99`) |
 | --- | --- | --- | --- |
-| Parallel writes (`eventual`, 800 items) | 1 / 4 / 8 / 16 tasks | `14,624.3` / `43,047.3` / `54,100.4` / `57,965.0` ops/s | `0.10ms` / `0.50ms` (8 tasks); `0.17ms` / `1.20ms` (16 tasks) |
-| Parallel writes (`immediate`, 200 items) | 8 tasks | `55,287.8` ops/s | `0.11ms` / `0.36ms` |
-| Point lookups (`MemoryStore::get`, 20k ops) | 1 / 4 / 8 / 16 tasks | `829,021.3` / `1,798,921.9` / `2,266,967.6` / `3,058,045.1` ops/s | `2.0us` / `2.0us` (8 tasks) |
-| Hybrid queries (BM25 + 2-hop graph + budget pack) | 1 / 4 / 8 / 16 tasks | `575.5` / `2,095.3` / `2,306.4` / `2,475.7` QPS | `3.09ms` / `4.44ms` (16 tasks) |
-| Mixed readers + active writers | 8 readers + 4 writers | `2,270.4` QPS / `16,532.4` ops/s | readers `3.09ms` / `6.34ms`; writers `0.09ms` / `1.70ms` |
+| Parallel writes (`eventual`, 800 items) | 1 / 4 / 8 / 16 tasks | `19,969.8` / `50,571.1` / `70,990.2` / `78,364.0` ops/s | `0.09ms` / `0.38ms` (8 tasks); `0.14ms` / `0.66ms` (16 tasks) |
+| Parallel writes (`immediate`, 200 items) | 8 tasks | `75,350.2` ops/s | `0.08ms` / `0.28ms` |
+| Point lookups (`MemoryStore::get`, 20k ops) | 1 / 4 / 8 / 16 tasks | `1,058,273.7` / `2,236,742.7` / `3,944,383.4` / `4,165,494.3` ops/s | `1.0us` / `2.0us` (8 tasks) |
+| Hybrid queries (BM25 + 2-hop graph + budget pack) | 1 / 4 / 8 / 16 tasks | `799.2` / `2,511.6` / `2,815.0` / `2,422.0` QPS | `2.68ms` / `3.63ms` (8 tasks); `3.13ms` / `4.40ms` (16 tasks) |
+| Mixed readers + active writers | 8 readers + 4 writers | `2,055.1` QPS / `18,357.6` ops/s | readers `3.62ms` / `6.77ms`; writers `0.10ms` / `1.67ms` |

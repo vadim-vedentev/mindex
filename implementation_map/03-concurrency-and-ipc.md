@@ -28,9 +28,10 @@ Canonical specification for lock-free parallel reads, non-blocking parallel writ
 
 1. **MVCC Snapshot Isolation (`SurrealKV`):** Read transactions pin an atomic sequence watermark; active writes and background SSTable compactions never acquire reader-blocking locks.
 2. **Immutable Searcher Snapshots (`Tantivy`):** `reader.searcher()` returns a wait-free handle pinned to current committed segments; background segment merges and commits happen asynchronously and atomically swap the reader pointer.
-3. **Lock-Free In-Memory Graph & Card Cache (`HotGraphCache`):**
-   - Stores compact node metadata (`CompactNodeMeta` including compact `summary` and `tags`), $O(1)$ `EpistemicAccumulator` state, amortized `EdgeBucket` outgoing/incoming adjacency (`edges_out` / `edges_in` return owned snapshots cleanly), bounded `MAX_REF_PEERS_PER_KEY = 128`, RAM `card()`, prefix `matching_ref_keys()`, and multi-ID exact dedup tracking in concurrent `DashMap` shards.
-   - Readers traverse 1–3 spreading-activation hops and serve `DetailLevel::Cards` projections purely in RAM without mutex contention or disk seeks.
+3. **Concurrent In-Memory Graph, Reference & Card Cache (`HotGraphCache`):**
+   - Stores compact node metadata (`CompactNodeMeta` including compact `summary` and `tags`), $O(1)$ `EpistemicAccumulator` state, amortized `EdgeBucket` outgoing/incoming adjacency (`edges_out` / `edges_in` return owned snapshots cleanly), bounded `MAX_REF_PEERS_PER_KEY = 128`, RAM `card()`, a sorted lowercased `BTreeMap` secondary index supporting `RefMatchMode::{Exact, Prefix, Contains}` ($O(\log R)$ exact/prefix lookups without per-entry string allocations), and multi-ID exact dedup tracking in concurrent `DashMap` shards.
+   - Readers traverse 1–3 spreading-activation hops and serve `DetailLevel::Cards` projections purely in RAM without disk seeks.
+   - Blocking operations (`FtsIndex::open`, `flush_wal(true)`, and dedup `get`/`get_many` reads after releasing `dedup_stripes`) run on `tokio::task::spawn_blocking` so Tokio async workers stay unblocked.
 
 ---
 
@@ -61,12 +62,12 @@ Within `<data_dir>`:
 2. **If lock acquired (Leader):**
    - Clean stale `mindex.sock` and **bind `mindex.sock` (`0o600`) immediately** with a `tokio::sync::watch` readiness channel *before* opening `MemoryStore` so concurrent followers connect immediately and await store initialization without polling failures.
    - Serve local `stdin/stdout` MCP traffic alongside UDS client streams (local stdio + UDS allow external paths for CLI convenience).
-   - On Leader shutdown (`stdin` EOF + optional `--linger-secs`, or `SIGINT`/`SIGTERM`): stop UDS listener and drain in-flight clients -> **unlink `mindex.sock` before closing store** -> flush WAL and close `SurrealKV`/`Tantivy` -> release `mindex.lock`.
+   - On Leader shutdown (`stdin` EOF + optional `--linger-secs`, or `SIGINT`/`SIGTERM`): cancel & drain stdio service (bounded `2s`) -> **unlink `mindex.sock` first** so new followers stop dialing -> cancel UDS listener and drain active UDS clients in parallel (shared `2s` deadline) -> flush WAL and close `SurrealKV`/`Tantivy` -> release `mindex.lock`.
 3. **If lock held (Follower):**
-   - Connect to `mindex.sock` and act as a full-duplex JSON-RPC proxy between `stdin/stdout` and Leader's UDS listener, recording only `initialize`/`notifications/initialized` preamble and `in_flight` request metadata (`id`, raw line, `idempotent` flag).
+   - Connect to `mindex.sock` (using PID-jittered backoff in `acquire_or_connect`) and act as a full-duplex JSON-RPC proxy between `stdin/stdout` and Leader's UDS listener, recording only `initialize`/`notifications/initialized` preamble and `in_flight` request metadata (`id`, raw line, `method`, `idempotent` flag; only frames with both `"method"` and non-null `"id"` are tracked).
    - On UDS disconnect while idle (`in_flight` empty), stay lazily detached until either `stdin` closes or the next request arrives.
-   - **Failover Idempotency Guard:** On unexpected leader crash while requests are in flight, emit JSON-RPC `-32000` errors for in-flight **non-idempotent** mutations (`memory_remember`, `memory_link`, `import_jsonl`, `export_jsonl`) rather than blindly duplicating writes, and replay only **idempotent** requests after re-electing/promoting and replaying `initialize`.
-   - Local CLI admin subcommands (`inspect`, `export`, `import`, `rebuild-fts`) automatically retry short UDS startup backoff, validate `isError` responses, and exit cleanly; `mindex inspect` on a nonexistent `data_dir` reports an empty read-only summary without creating directories or lock files.
+   - **Failover Idempotency & Timeout Guard:** On unexpected leader crash while requests are in flight, emit JSON-RPC `-32000` errors for in-flight **non-idempotent** mutations (`memory_remember`, `memory_link`, `import_jsonl`, `export_jsonl`) rather than blindly duplicating writes, and replay only **idempotent** requests after re-electing/promoting. Synthetic `initialize` replay is skipped when an `initialize` request is already in `in_flight` (preventing double-initialize) and bounded by `shutdown` + `10s` timeout.
+   - Local CLI admin subcommands (`inspect`, `export`, `import`, `rebuild-fts`) reuse a single bounded-timeout UDS connection (`call_tools_over_uds`), retry leader-lock acquisition if a leader exits during the lock->connect window, validate `isError` responses, and exit cleanly; `mindex inspect` on a nonexistent `data_dir` reports an empty read-only summary without creating directories or lock files.
 
 **Explicit Daemon Mode (`mindex serve --http 127.0.0.1:PORT`):**
 - Holds `mindex.lock`, serves Streamable HTTP `/mcp` with `allow_external_paths = false` (strict `data_dir` containment), and simultaneously serves `mindex.sock` (`allow_external_paths = true`) for local `stdio` and CLI peers.

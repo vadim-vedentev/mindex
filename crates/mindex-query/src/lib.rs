@@ -5,6 +5,7 @@ pub mod planner;
 pub mod types;
 
 pub use error::QueryError;
+pub use mindex_store::RefMatchMode;
 pub use planner::QueryEngine;
 pub use types::{
     ContextRequest, DetailLevel, MemoryDetail, MemoryQuery, QueryHit, QueryResult, RefQuery,
