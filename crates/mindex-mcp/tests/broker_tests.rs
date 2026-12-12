@@ -503,7 +503,7 @@ async fn fragmented_large_frames_failover_idempotency_and_sigkill_recovery() -> 
         "result": {
             "protocolVersion": "2026-07-28",
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "mindex", "version": "0.1.0" }
+            "serverInfo": { "name": "mindex", "version": env!("CARGO_PKG_VERSION") }
         }
     }))?;
     mock_reader
