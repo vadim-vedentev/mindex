@@ -11,11 +11,13 @@ pub use epistemic::{
 };
 pub use error::CoreError;
 pub use guardrails::{
-    BOOST_BODY, BOOST_REFS, BOOST_SUMMARY, BOOST_TAGS, MAX_BODY_BYTES, MAX_REFERENCES,
-    MAX_SUMMARY_BYTES, MAX_TAG_BYTES, MAX_TAGS, MemoryDraft, RelationDraft, SOFT_BODY_BYTES,
-    build_edge_assertion, compute_content_hash, compute_simhash, compute_simhash_parts,
-    estimate_tokens, hamming_distance, scan_secrets, scrub_edge, scrub_item, tokenize_code_ident,
-    validate_and_build, validate_edge_record, validate_item_record, validate_item_structure,
+    BOOST_BODY, BOOST_REFS, BOOST_SUMMARY, BOOST_TAGS, MAX_AGENT_BYTES, MAX_BODY_BYTES,
+    MAX_RATIONALE_BYTES, MAX_REFERENCES, MAX_SESSION_ID_BYTES, MAX_SUMMARY_BYTES, MAX_TAG_BYTES,
+    MAX_TAGS, MemoryDraft, RelationDraft, SOFT_BODY_BYTES, build_edge_assertion,
+    compute_content_hash, compute_simhash, compute_simhash_parts, estimate_tokens,
+    hamming_distance, scan_secrets, scrub_edge, scrub_item, tokenize_code_ident,
+    validate_and_build, validate_edge_record, validate_edge_structure, validate_item_record,
+    validate_item_structure,
 };
 pub use types::{
     CaptureMode, CaptureSource, GitObjKind, MemoryCard, MemoryId, MemoryItem, MemoryKind,

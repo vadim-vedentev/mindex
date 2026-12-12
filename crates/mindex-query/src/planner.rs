@@ -1,11 +1,13 @@
 use crate::error::QueryError;
 use crate::types::{
-    ContextRequest, DetailLevel, MemoryDetail, MemoryQuery, QueryHit, QueryResult, StatusFilter,
+    ContextRequest, DetailLevel, MemoryDetail, MemoryQuery, QueryHit, QueryResult, RefQuery,
+    StatusFilter,
 };
 use chrono::Utc;
 use mindex_core::{
     BOOST_BODY, BOOST_REFS, BOOST_SUMMARY, BOOST_TAGS, EdgeAssertion, EdgeKind, EffectiveState,
-    MemoryCard, MemoryId, MemoryItem, MemoryKind, RefTarget, estimate_tokens, tokenize_code_ident,
+    MemoryCard, MemoryId, MemoryItem, MemoryKind, RefTarget, estimate_tokens, normalize_posix_path,
+    tokenize_code_ident,
 };
 use mindex_store::{CompactNodeMeta, MemoryStore};
 use std::cmp::Ordering;
@@ -50,6 +52,10 @@ impl QueryEngine {
 
         let limit = q.limit.clamp(1, 50);
         let seed_cap = (limit * 6).max(60);
+        let effective_date_to = match (q.date_to_ms, q.as_of_ms) {
+            (Some(d), Some(a)) => Some(d.min(a)),
+            (d, a) => d.or(a),
+        };
         let now_ms = cursor_bound
             .as_ref()
             .map(|(_, _, c_now)| *c_now)
@@ -57,6 +63,7 @@ impl QueryEngine {
             .unwrap_or_else(|| Utc::now().timestamp_millis().max(0) as u64);
 
         let mut signals: HashMap<MemoryId, CandidateSignal> = HashMap::new();
+        let mut precomputed_ref_set: Option<HashSet<MemoryId>> = None;
         let has_lexical = q.query.as_deref().is_some_and(|s| !s.trim().is_empty());
 
         // Stage 1: Seed Candidate Generation
@@ -76,7 +83,7 @@ impl QueryEngine {
                 q.kinds.as_deref(),
                 tag_filter,
                 q.date_from_ms,
-                q.date_to_ms,
+                effective_date_to,
                 lex_cap,
             )?;
             for (id, raw_score) in lex_hits {
@@ -89,7 +96,8 @@ impl QueryEngine {
         }
 
         if let Some(seed_id) = q.seed_id
-            && self.store.hot_graph().contains(seed_id)
+            && let Some(meta) = self.store.node_meta(seed_id)
+            && q.as_of_ms.is_none_or(|c| meta.created_at_ms <= c)
         {
             let entry = signals.entry(seed_id).or_default();
             entry.activation = 1.0;
@@ -98,18 +106,17 @@ impl QueryEngine {
 
         // Pure filtered seeds when no lexical query is given, or filter lexical seeds by reference.
         if !has_lexical && q.seed_id.is_none() {
-            let filter_ids = self.collect_filtered_seeds(&q, seed_cap)?;
+            let filter_ids = self.collect_filtered_seeds(&q, effective_date_to, seed_cap)?;
             for (idx, id) in filter_ids.into_iter().enumerate() {
                 let base = 1.0 - (idx as f32 / (seed_cap as f32 + 1.0)) * 0.4;
                 let entry = signals.entry(id).or_default();
                 entry.activation = entry.activation.max(base);
             }
         } else if has_lexical && let Some(ref ref_q) = q.reference {
-            let ref_ids = self.store.scan_by_reference(
-                ref_q.kind,
-                &ref_q.value,
-                (seed_cap * 16).max(1000),
-            )?;
+            let ref_val = normalize_ref_query_value(ref_q);
+            let ref_ids =
+                self.store
+                    .scan_by_reference(ref_q.kind, &ref_val, (seed_cap * 16).max(1000))?;
             let ref_set: HashSet<MemoryId> = ref_ids.iter().copied().collect();
             signals.retain(|id, _| q.seed_id == Some(*id) || ref_set.contains(id));
 
@@ -125,10 +132,10 @@ impl QueryEngine {
                         .into_iter()
                         .filter(|id| {
                             !signals.contains_key(id)
-                                && self
-                                    .store
-                                    .node_meta(*id)
-                                    .is_some_and(|m| self.matches_non_ref_filters(&m, &q, false))
+                                && self.store.node_meta(*id).is_some_and(|m| {
+                                    q.as_of_ms.is_none_or(|c| m.created_at_ms <= c)
+                                        && self.matches_non_ref_filters(&m, &q, false)
+                                })
                         })
                         .take(500)
                         .collect();
@@ -162,6 +169,7 @@ impl QueryEngine {
                     }
                 }
             }
+            precomputed_ref_set = Some(ref_set);
         }
 
         // Stage 2: Associative Spreading Activation
@@ -171,7 +179,7 @@ impl QueryEngine {
         }
 
         // Stage 3: Supersession Resolution & Filtering
-        let resolved = self.resolve_and_filter(signals, &q)?;
+        let resolved = self.resolve_and_filter(signals, &q, precomputed_ref_set)?;
         let total_candidates = resolved.len();
 
         // Stage 4: Hybrid Ranking
@@ -614,6 +622,7 @@ impl QueryEngine {
     fn collect_filtered_seeds(
         &self,
         q: &MemoryQuery,
+        effective_date_to: Option<u64>,
         seed_cap: usize,
     ) -> Result<Vec<MemoryId>, QueryError> {
         let probe = (seed_cap * 8).max(500);
@@ -629,6 +638,7 @@ impl QueryEngine {
                     continue;
                 }
                 if let Some(meta) = self.store.node_meta(id)
+                    && q.as_of_ms.is_none_or(|c| meta.created_at_ms <= c)
                     && self.matches_non_ref_filters(&meta, q, false)
                 {
                     seen.insert(id);
@@ -639,14 +649,13 @@ impl QueryEngine {
         };
 
         if let Some(ref ref_q) = q.reference {
-            let ids = self
-                .store
-                .scan_by_reference(ref_q.kind, &ref_q.value, probe)?;
+            let ref_val = normalize_ref_query_value(ref_q);
+            let ids = self.store.scan_by_reference(ref_q.kind, &ref_val, probe)?;
             let _ = push_filtered(ids);
             return Ok(out);
         }
 
-        if let Some(first_tag) = q.tags.first() {
+        if let Some(first_tag) = q.tags.iter().map(|t| t.trim()).find(|t| !t.is_empty()) {
             let ids = self.store.scan_by_tag(first_tag, probe)?;
             let saturated = push_filtered(ids);
             if !saturated && let Some(ref ns) = q.namespace {
@@ -654,7 +663,7 @@ impl QueryEngine {
                     ns,
                     q.include_sub_namespaces,
                     q.date_from_ms,
-                    q.date_to_ms,
+                    effective_date_to,
                     probe,
                 )?;
                 let _ = push_filtered(ns_ids);
@@ -667,7 +676,7 @@ impl QueryEngine {
                 ns,
                 q.include_sub_namespaces,
                 q.date_from_ms,
-                q.date_to_ms,
+                effective_date_to,
                 probe,
             )?;
             let _ = push_filtered(ids);
@@ -676,7 +685,7 @@ impl QueryEngine {
 
         let ids = self
             .store
-            .scan_by_date(q.date_from_ms, q.date_to_ms, probe)?;
+            .scan_by_date(q.date_from_ms, effective_date_to, probe)?;
         let _ = push_filtered(ids);
         Ok(out)
     }
@@ -734,10 +743,12 @@ impl QueryEngine {
                         if entry.reasons.len() < 4 && !entry.reasons.contains(&reason) {
                             entry.reasons.push(reason);
                         }
-                        next_frontier_map
-                            .entry(edge.peer)
-                            .and_modify(|v| *v = v.max(transmitted))
-                            .or_insert(transmitted);
+                        if !closed.contains(&edge.peer) {
+                            next_frontier_map
+                                .entry(edge.peer)
+                                .and_modify(|v| *v = v.max(transmitted))
+                                .or_insert(transmitted);
+                        }
                     }
                 }
 
@@ -765,10 +776,12 @@ impl QueryEngine {
                         if entry.reasons.len() < 4 && !entry.reasons.contains(&reason) {
                             entry.reasons.push(reason);
                         }
-                        next_frontier_map
-                            .entry(peer)
-                            .and_modify(|v| *v = v.max(transmitted))
-                            .or_insert(transmitted);
+                        if !closed.contains(&peer) {
+                            next_frontier_map
+                                .entry(peer)
+                                .and_modify(|v| *v = v.max(transmitted))
+                                .or_insert(transmitted);
+                        }
                     }
                 }
             }
@@ -787,19 +800,19 @@ impl QueryEngine {
         &self,
         signals: HashMap<MemoryId, CandidateSignal>,
         q: &MemoryQuery,
+        precomputed_ref_set: Option<HashSet<MemoryId>>,
     ) -> Result<HashMap<MemoryId, CandidateSignal>, QueryError> {
         let mut resolved: HashMap<MemoryId, CandidateSignal> = HashMap::new();
-        let ref_whitelist: Option<HashSet<MemoryId>> = if let Some(ref ref_q) = q.reference {
-            if q.seed_id.is_some() {
-                Some(
-                    self.store
-                        .scan_by_reference(ref_q.kind, &ref_q.value, 500)?
-                        .into_iter()
-                        .collect(),
-                )
-            } else {
-                None
-            }
+        let ref_whitelist: Option<HashSet<MemoryId>> = if let Some(set) = precomputed_ref_set {
+            Some(set)
+        } else if let Some(ref ref_q) = q.reference {
+            let ref_val = normalize_ref_query_value(ref_q);
+            Some(
+                self.store
+                    .scan_by_reference(ref_q.kind, &ref_val, 1000)?
+                    .into_iter()
+                    .collect(),
+            )
         } else {
             None
         };
@@ -842,6 +855,7 @@ impl QueryEngine {
             if let Some(ref wl) = ref_whitelist
                 && !is_seed
                 && !wl.contains(&target_id)
+                && replaced_from.is_none_or(|old| !wl.contains(&old))
             {
                 continue;
             }
@@ -915,6 +929,9 @@ impl QueryEngine {
         if !q.tags.is_empty() {
             for required_tag in &q.tags {
                 let norm = required_tag.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    continue;
+                }
                 if !meta.tags.iter().any(|t| t == &norm) {
                     return false;
                 }
@@ -971,6 +988,14 @@ impl QueryEngine {
             }
         }
         chain
+    }
+}
+
+fn normalize_ref_query_value(ref_q: &RefQuery) -> String {
+    if ref_q.kind == Some(RefTarget::KIND_FILE_SPAN) {
+        normalize_posix_path(&ref_q.value)
+    } else {
+        ref_q.value.trim().to_owned()
     }
 }
 

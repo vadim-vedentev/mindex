@@ -151,17 +151,20 @@ pub fn parse_date_bound(raw: &str, is_upper_bound: bool) -> Result<u64, QueryErr
         return Ok(Utc.from_utc_datetime(&naive).timestamp_millis().max(0) as u64);
     }
     if let Some(rest) = trimmed.strip_prefix('-')
-        && rest.len() >= 2
+        && let Some(unit) = rest.chars().next_back()
     {
-        let (num_str, unit) = rest.split_at(rest.len() - 1);
+        let num_str = &rest[..rest.len() - unit.len_utf8()];
+        if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(QueryError::InvalidDate(raw.to_owned()));
+        }
         let qty: i64 = num_str
             .parse()
             .map_err(|_| QueryError::InvalidDate(raw.to_owned()))?;
         let secs = match unit {
-            "d" | "D" => qty.saturating_mul(86_400),
-            "h" | "H" => qty.saturating_mul(3_600),
-            "m" | "M" => qty.saturating_mul(60),
-            "s" | "S" => qty,
+            'd' | 'D' => qty.saturating_mul(86_400),
+            'h' | 'H' => qty.saturating_mul(3_600),
+            'm' | 'M' => qty.saturating_mul(60),
+            's' | 'S' => qty,
             _ => return Err(QueryError::InvalidDate(raw.to_owned())),
         };
         let target_ms = Utc::now()

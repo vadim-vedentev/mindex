@@ -1,7 +1,8 @@
 use mindex_core::{
     CaptureMode, CaptureSource, CompactEdge, CoreError, EdgeAssertion, EdgeKind, EffectiveState,
-    EpistemicAccumulator, GitObjKind, MAX_BODY_BYTES, MAX_REFERENCES, MAX_SUMMARY_BYTES, MAX_TAGS,
-    MemoryDraft, MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget, RelationDraft,
+    EpistemicAccumulator, GitObjKind, MAX_AGENT_BYTES, MAX_BODY_BYTES, MAX_RATIONALE_BYTES,
+    MAX_REFERENCES, MAX_SESSION_ID_BYTES, MAX_SUMMARY_BYTES, MAX_TAGS, MemoryDraft, MemoryId,
+    MemoryItem, MemoryKind, Namespace, RefTarget, RelationDraft, build_edge_assertion,
     compute_content_hash, compute_simhash, compute_simhash_parts, estimate_tokens,
     fold_effective_state, hamming_distance, scan_secrets, scrub_edge, scrub_item,
     tokenize_code_ident, validate_and_build, validate_edge_record, validate_item_record,
@@ -514,6 +515,160 @@ fn validation_bounds_tokenizer_hashes_and_scrub_helpers() -> Result<(), Box<dyn 
         content_hash: 0,
         simhash: 0,
     };
+
+    Ok(())
+}
+
+#[test]
+fn metadata_secrets_bounds_nul_bytes_and_utf8_summary_clip() -> Result<(), Box<dyn Error>> {
+    // Secret inside source.session_id must be rejected before auto-injecting RefTarget::Session.
+    let sid_secret = validate_and_build(MemoryDraft {
+        summary: Some("clean summary".into()),
+        body: None,
+        namespace: "sec".into(),
+        kind: MemoryKind::Fact,
+        tags: vec![],
+        references: vec![],
+        source: CaptureSource {
+            agent: Some("agent".into()),
+            session_id: Some("ghp_abcdefghijklmnopqrstuvwxyz1234".into()),
+            mode: CaptureMode::Auto,
+        },
+        relations: vec![],
+    });
+    std::assert_matches!(
+        sid_secret,
+        Err(CoreError::SecretDetected { rule: "github_pat" })
+    );
+
+    // Secret inside source.agent must be rejected.
+    let agent_secret = validate_and_build(MemoryDraft {
+        summary: Some("clean summary".into()),
+        body: None,
+        namespace: "sec".into(),
+        kind: MemoryKind::Fact,
+        tags: vec![],
+        references: vec![],
+        source: CaptureSource {
+            agent: Some("AKIAIOSFODNN7EXAMPLE".into()),
+            session_id: None,
+            mode: CaptureMode::Auto,
+        },
+        relations: vec![],
+    });
+    std::assert_matches!(
+        agent_secret,
+        Err(CoreError::SecretDetected {
+            rule: "aws_access_key"
+        })
+    );
+
+    // Oversized metadata and edge rationale must be rejected.
+    let long_sid = validate_and_build(MemoryDraft {
+        summary: Some("ok".into()),
+        body: None,
+        namespace: "sec".into(),
+        kind: MemoryKind::Fact,
+        tags: vec![],
+        references: vec![],
+        source: CaptureSource {
+            agent: None,
+            session_id: Some("s".repeat(MAX_SESSION_ID_BYTES + 1)),
+            mode: CaptureMode::Explicit,
+        },
+        relations: vec![],
+    });
+    std::assert_matches!(
+        long_sid,
+        Err(CoreError::MetadataTooLong {
+            field: "session_id",
+            ..
+        })
+    );
+
+    let long_agent = validate_and_build(MemoryDraft {
+        summary: Some("ok".into()),
+        body: None,
+        namespace: "sec".into(),
+        kind: MemoryKind::Fact,
+        tags: vec![],
+        references: vec![],
+        source: CaptureSource {
+            agent: Some("a".repeat(MAX_AGENT_BYTES + 1)),
+            session_id: None,
+            mode: CaptureMode::Explicit,
+        },
+        relations: vec![],
+    });
+    std::assert_matches!(
+        long_agent,
+        Err(CoreError::MetadataTooLong { field: "agent", .. })
+    );
+
+    let from = MemoryId::new();
+    let to = MemoryId::new();
+    std::assert_matches!(
+        build_edge_assertion(
+            from,
+            to,
+            EdgeKind::RelatesTo,
+            None,
+            Some("r".repeat(MAX_RATIONALE_BYTES + 1)),
+        ),
+        Err(CoreError::RationaleTooLong { .. })
+    );
+    std::assert_matches!(
+        build_edge_assertion(
+            from,
+            to,
+            EdgeKind::RelatesTo,
+            Some("glpat-abcdefghijklmnopqrstuvwx".into()),
+            None,
+        ),
+        Err(CoreError::SecretDetected { rule: "gitlab_pat" })
+    );
+
+    // NUL bytes in RefTarget fields must be rejected before 0x05 key encoding.
+    let nul_refs = [
+        RefTarget::FileSpan {
+            path: "src/a\0b.rs".into(),
+            line_start: None,
+            line_end: None,
+        },
+        RefTarget::Uri {
+            scheme: "https".into(),
+            value: "example.com/\0bad".into(),
+        },
+        RefTarget::Session {
+            agent: None,
+            session_id: "sess\0bad".into(),
+            step: None,
+        },
+        RefTarget::GitObject {
+            repo: None,
+            kind: GitObjKind::Commit,
+            oid: "abc\0def".into(),
+            path: None,
+        },
+    ];
+    for r in nul_refs {
+        std::assert_matches!(r.normalize(), Err(CoreError::InvalidReference(_)));
+    }
+
+    // Multi-byte UTF-8 body derives a valid UTF-8 summary <= MAX_SUMMARY_BYTES without panicking.
+    let emoji_body = "🦀".repeat(100);
+    let (clipped, _) = validate_and_build(MemoryDraft {
+        summary: None,
+        body: Some(emoji_body),
+        namespace: "utf8".into(),
+        kind: MemoryKind::Fact,
+        tags: vec![],
+        references: vec![],
+        source: CaptureSource::default(),
+        relations: vec![],
+    })?;
+    assert!(clipped.summary.len() <= MAX_SUMMARY_BYTES);
+    assert!(clipped.summary.ends_with("..."));
 
     Ok(())
 }

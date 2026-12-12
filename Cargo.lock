@@ -1332,7 +1332,6 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 name = "mindex-core"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "postcard",
  "regex",
  "schemars",
@@ -1349,7 +1348,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "bytes",
  "chrono",
  "clap",
  "dirs",
@@ -1361,7 +1359,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1380,16 +1377,13 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]
 name = "mindex-store"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "dashmap",
- "futures",
  "mindex-core",
  "postcard",
  "serde",
@@ -1400,7 +1394,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "ulid",
  "xxhash-rust",
 ]
 

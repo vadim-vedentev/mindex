@@ -13,7 +13,9 @@ pub fn resource_templates() -> Vec<ResourceTemplate> {
     vec![
         ResourceTemplate::new("mindex://memory/{id}", "memory_item")
             .with_title("Readonly Memory Item")
-            .with_description("Immutable memory record, metadata, references, and effective state.")
+            .with_description(
+                "Immutable memory record, metadata, and references (use /graph or memory_get for live effective_state).",
+            )
             .with_mime_type("application/json"),
         ResourceTemplate::new("mindex://memory/{id}/graph", "memory_graph")
             .with_title("Memory Lineage & Graph Neighborhood")
@@ -34,24 +36,32 @@ pub fn resource_templates() -> Vec<ResourceTemplate> {
     ]
 }
 
-/// Lists concrete namespace resources discovered in the active store.
+/// Lists static store stats and concrete namespace resources discovered in the active store.
 pub fn list_static_resources(store: &MemoryStore) -> Result<Vec<Resource>, McpError> {
+    let stats = store.stats();
     let namespaces = store.namespace_stats(None);
-    Ok(namespaces
-        .into_iter()
-        .take(32)
-        .map(|ns| {
+    let mut out = Vec::with_capacity(namespaces.len().min(32) + 1);
+    out.push(
+        Resource::new("mindex://stats", "store_stats")
+            .with_title("Store Statistics")
+            .with_description(format!(
+                "{} memories, {} edges, {} namespaces",
+                stats.total_memories, stats.total_edges, stats.namespaces
+            ))
+            .with_mime_type("application/json"),
+    );
+    for ns in namespaces.into_iter().take(32) {
+        let live = ns.active + ns.verified + ns.contested;
+        out.push(
             Resource::new(
                 format!("mindex://namespace/{}/recent", ns.namespace),
                 format!("ns:{}", ns.namespace),
             )
-            .with_description(format!(
-                "{} active / {} total memories",
-                ns.active, ns.total_items
-            ))
-            .with_mime_type("application/json")
-        })
-        .collect())
+            .with_description(format!("{live} live / {} total memories", ns.total_items))
+            .with_mime_type("application/json"),
+        );
+    }
+    Ok(out)
 }
 
 /// Resolves any `mindex://...` resource URI and attaches appropriate SEP-2549 cache hints.
@@ -60,6 +70,15 @@ pub fn read_resource_uri(
     query: &QueryEngine,
     uri: &str,
 ) -> Result<ReadResourceResult, McpError> {
+    if uri == "mindex://stats" {
+        let body = serde_json::to_string_pretty(&store.stats())
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        return Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(body, uri).with_mime_type("application/json"),
+        ])
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private));
+    }
     if let Some(rest) = uri.strip_prefix("mindex://memory/") {
         if let Some(id_str) = rest.strip_suffix("/graph") {
             let id = parse_id(id_str)?;
@@ -82,7 +101,7 @@ pub fn read_resource_uri(
         }
 
         let id = parse_id(rest)?;
-        let Some((item, effective_state)) = store
+        let Some((item, _)) = store
             .get(id)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?
         else {
@@ -91,9 +110,9 @@ pub fn read_resource_uri(
                 None,
             ));
         };
+        // Strictly immutable payload so the 24-hour SEP-2549 cache TTL never serves stale state.
         let payload = json!({
             "item": item,
-            "effective_state": effective_state,
         });
         let body = serde_json::to_string_pretty(&payload)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;

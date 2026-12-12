@@ -3,7 +3,7 @@ use crate::error::CoreError;
 use crate::types::{
     CaptureMode, CaptureSource, MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget,
 };
-use regex::Regex;
+use regex::RegexSet;
 use std::sync::LazyLock;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
@@ -13,6 +13,9 @@ pub const MAX_BODY_BYTES: usize = 8192;
 pub const MAX_TAGS: usize = 16;
 pub const MAX_TAG_BYTES: usize = 48;
 pub const MAX_REFERENCES: usize = 32;
+pub const MAX_RATIONALE_BYTES: usize = 2048;
+pub const MAX_SESSION_ID_BYTES: usize = 128;
+pub const MAX_AGENT_BYTES: usize = 128;
 
 /// Canonical lexical field boosts shared between `HotDeltaBuffer` and Tantivy FTS.
 pub const BOOST_SUMMARY: f32 = 2.5;
@@ -41,52 +44,52 @@ pub struct RelationDraft {
     pub rationale: Option<String>,
 }
 
-static SECRET_RULES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
-    let patterns: &[(&'static str, &str)] = &[
-        ("pem_private_key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-        (
-            "sk_api_key",
-            r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b",
-        ),
-        ("stripe_key", r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b"),
-        (
-            "github_pat",
-            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
-        ),
-        ("github_fine_pat", r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-        ("gitlab_pat", r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
-        ("aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
-        ("slack_token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-        (
-            "bearer_jwt",
-            r"(?i)\bbearer\s+eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
-        ),
-    ];
-    patterns
-        .iter()
-        .filter_map(|(name, pat)| Regex::new(pat).ok().map(|re| (*name, re)))
-        .collect()
+const SECRET_PATTERNS: &[(&str, &str)] = &[
+    ("pem_private_key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    (
+        "sk_api_key",
+        r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b",
+    ),
+    ("stripe_key", r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b"),
+    (
+        "github_pat",
+        r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
+    ),
+    ("github_fine_pat", r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    ("gitlab_pat", r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
+    ("aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
+    ("slack_token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    (
+        "bearer_jwt",
+        r"(?i)\bbearer\s+eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+    ),
+];
+
+static SECRET_SCANNER: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new(SECRET_PATTERNS.iter().map(|(_, pat)| *pat)).unwrap_or_else(|_| RegexSet::empty())
 });
 
-/// Scans text for common credentials/secrets before persisting memories.
+/// Scans text for common credentials/secrets in a single `RegexSet` pass before persisting memories.
 pub fn scan_secrets(text: &str) -> Result<(), CoreError> {
-    for (rule, re) in SECRET_RULES.iter() {
-        if re.is_match(text) {
-            return Err(CoreError::SecretDetected { rule });
-        }
+    if let Some(idx) = SECRET_SCANNER.matches(text).iter().next()
+        && let Some(&(rule, _)) = SECRET_PATTERNS.get(idx)
+    {
+        return Err(CoreError::SecretDetected { rule });
     }
     Ok(())
 }
 
 fn collect_secret_matches(text: &str, out: &mut Vec<&'static str>) {
-    for (rule, re) in SECRET_RULES.iter() {
-        if re.is_match(text) && !out.contains(rule) {
-            out.push(*rule);
+    for idx in SECRET_SCANNER.matches(text) {
+        if let Some(&(rule, _)) = SECRET_PATTERNS.get(idx)
+            && !out.contains(&rule)
+        {
+            out.push(rule);
         }
     }
 }
 
-/// Scans an existing `MemoryItem` across summary, body, tags, and reference text fields,
+/// Scans an existing `MemoryItem` across summary, body, tags, source metadata, and reference text fields,
 /// returning all matched secret rule names.
 #[must_use]
 pub fn scrub_item(item: &MemoryItem) -> Vec<&'static str> {
@@ -96,8 +99,14 @@ pub fn scrub_item(item: &MemoryItem) -> Vec<&'static str> {
     for tag in &item.tags {
         collect_secret_matches(tag, &mut matched);
     }
+    if let Some(ref sid) = item.source.session_id {
+        collect_secret_matches(sid, &mut matched);
+    }
+    if let Some(ref agent) = item.source.agent {
+        collect_secret_matches(agent, &mut matched);
+    }
     for r in &item.references {
-        let _ = r.visit_text_fields(|s| -> Result<(), std::convert::Infallible> {
+        let Ok(()) = r.visit_text_fields(|s| -> Result<(), !> {
             collect_secret_matches(s, &mut matched);
             Ok(())
         });
@@ -105,14 +114,54 @@ pub fn scrub_item(item: &MemoryItem) -> Vec<&'static str> {
     matched
 }
 
-/// Scans an existing `EdgeAssertion` rationale for leaked secrets.
+/// Scans an existing `EdgeAssertion` rationale and session metadata for leaked secrets.
 #[must_use]
 pub fn scrub_edge(edge: &EdgeAssertion) -> Vec<&'static str> {
     let mut matched = Vec::new();
     if let Some(ref rat) = edge.rationale {
         collect_secret_matches(rat, &mut matched);
     }
+    if let Some(ref sid) = edge.session_id {
+        collect_secret_matches(sid, &mut matched);
+    }
     matched
+}
+
+fn validate_metadata_field(
+    field: &'static str,
+    val: Option<&str>,
+    max: usize,
+    reject_nul: bool,
+) -> Result<(), CoreError> {
+    let Some(raw) = val else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if trimmed.len() > max {
+        return Err(CoreError::MetadataTooLong {
+            field,
+            len: trimmed.len(),
+            max,
+        });
+    }
+    if reject_nul && trimmed.contains('\0') {
+        return Err(CoreError::InvalidReference(format!(
+            "{field} cannot contain NUL bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_rationale_len(rationale: Option<&str>) -> Result<(), CoreError> {
+    if let Some(rat) = rationale
+        && rat.len() > MAX_RATIONALE_BYTES
+    {
+        return Err(CoreError::RationaleTooLong {
+            len: rat.len(),
+            max: MAX_RATIONALE_BYTES,
+        });
+    }
+    Ok(())
 }
 
 /// Estimates token count conservatively using `ceil(bytes / 3.8)`.
@@ -155,6 +204,25 @@ pub fn validate_and_build(
 
     scan_secrets(&summary)?;
     scan_secrets(&body)?;
+
+    validate_metadata_field(
+        "session_id",
+        draft.source.session_id.as_deref(),
+        MAX_SESSION_ID_BYTES,
+        true,
+    )?;
+    validate_metadata_field(
+        "agent",
+        draft.source.agent.as_deref(),
+        MAX_AGENT_BYTES,
+        true,
+    )?;
+    if let Some(ref sid) = draft.source.session_id {
+        scan_secrets(sid)?;
+    }
+    if let Some(ref agent) = draft.source.agent {
+        scan_secrets(agent)?;
+    }
 
     if draft.tags.len() > MAX_TAGS {
         return Err(CoreError::TooManyTags {
@@ -205,15 +273,13 @@ pub fn validate_and_build(
             .iter()
             .any(|r| matches!(r, RefTarget::Session { session_id, .. } if session_id == sid));
         if !has_session_ref && references.len() < MAX_REFERENCES {
-            references.push(RefTarget::Session {
-                agent: draft
-                    .source
-                    .agent
-                    .as_ref()
-                    .map(|a| a.trim().to_ascii_lowercase()),
+            let auto_ref = RefTarget::Session {
+                agent: draft.source.agent.clone(),
                 session_id: sid.to_owned(),
                 step: None,
-            });
+            }
+            .normalize()?;
+            references.push(auto_ref);
         }
     }
 
@@ -225,6 +291,7 @@ pub fn validate_and_build(
         if rel.target_id == id {
             return Err(CoreError::SelfRelation(id));
         }
+        validate_rationale_len(rel.rationale.as_deref())?;
         if let Some(ref rat) = rel.rationale {
             scan_secrets(rat)?;
         }
@@ -310,6 +377,29 @@ pub fn validate_item_structure(item: &MemoryItem) -> Result<(), CoreError> {
     for r in &item.references {
         let _ = r.clone().normalize()?;
     }
+    validate_metadata_field(
+        "session_id",
+        item.source.session_id.as_deref(),
+        MAX_SESSION_ID_BYTES,
+        true,
+    )?;
+    validate_metadata_field("agent", item.source.agent.as_deref(), MAX_AGENT_BYTES, true)?;
+    Ok(())
+}
+
+/// Validates structural invariants and bounds of an already-materialized `EdgeAssertion`
+/// without scanning for secrets (used by both [`validate_edge_record`] and store scrubbing).
+pub fn validate_edge_structure(edge: &EdgeAssertion) -> Result<(), CoreError> {
+    if edge.from == edge.to {
+        return Err(CoreError::SelfRelation(edge.from));
+    }
+    validate_rationale_len(edge.rationale.as_deref())?;
+    validate_metadata_field(
+        "session_id",
+        edge.session_id.as_deref(),
+        MAX_SESSION_ID_BYTES,
+        true,
+    )?;
     Ok(())
 }
 
@@ -322,6 +412,12 @@ pub fn validate_item_record(item: &MemoryItem) -> Result<(), CoreError> {
     for r in &item.references {
         r.visit_text_fields(scan_secrets)?;
     }
+    if let Some(ref sid) = item.source.session_id {
+        scan_secrets(sid)?;
+    }
+    if let Some(ref agent) = item.source.agent {
+        scan_secrets(agent)?;
+    }
     scan_secrets(&item.summary)?;
     scan_secrets(&item.body)?;
     Ok(())
@@ -329,11 +425,12 @@ pub fn validate_item_record(item: &MemoryItem) -> Result<(), CoreError> {
 
 /// Validates an already-materialized `EdgeAssertion` record (e.g., during JSONL import).
 pub fn validate_edge_record(edge: &EdgeAssertion) -> Result<(), CoreError> {
-    if edge.from == edge.to {
-        return Err(CoreError::SelfRelation(edge.from));
-    }
+    validate_edge_structure(edge)?;
     if let Some(ref rat) = edge.rationale {
         scan_secrets(rat)?;
+    }
+    if let Some(ref sid) = edge.session_id {
+        scan_secrets(sid)?;
     }
     Ok(())
 }
@@ -509,8 +606,18 @@ pub fn build_edge_assertion(
     if from == to {
         return Err(CoreError::SelfRelation(from));
     }
+    validate_rationale_len(rationale.as_deref())?;
+    validate_metadata_field(
+        "session_id",
+        session_id.as_deref(),
+        MAX_SESSION_ID_BYTES,
+        true,
+    )?;
     if let Some(ref rat) = rationale {
         scan_secrets(rat)?;
+    }
+    if let Some(ref sid) = session_id {
+        scan_secrets(sid)?;
     }
     let edge_id = MemoryId::new();
     Ok(EdgeAssertion {
@@ -544,9 +651,16 @@ fn clip_utf8_with_ellipsis(text: &str, max_bytes: usize) -> String {
         return text.to_owned();
     }
     let target = max_bytes.saturating_sub(3);
-    let mut end = target.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(target.min(text.len()));
     format!("{}...", text[..end].trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SECRET_PATTERNS, SECRET_SCANNER};
+
+    #[test]
+    fn secret_regex_set_compiles_all_rules() {
+        assert_eq!(SECRET_SCANNER.len(), SECRET_PATTERNS.len());
+    }
 }

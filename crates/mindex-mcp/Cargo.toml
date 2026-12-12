@@ -15,7 +15,6 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 dirs.workspace = true
@@ -26,7 +25,6 @@ mindex-store.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

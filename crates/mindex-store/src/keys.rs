@@ -82,17 +82,6 @@ pub fn ref_key(target: &RefTarget, mem_id: MemoryId) -> Vec<u8> {
 }
 
 #[must_use]
-pub fn ref_prefix(kind: Option<u8>, value_prefix: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(2 + value_prefix.len());
-    buf.push(PREFIX_REF);
-    if let Some(k) = kind {
-        buf.push(k);
-        buf.extend_from_slice(value_prefix.as_bytes());
-    }
-    buf
-}
-
-#[must_use]
 pub fn ns_key(ns: &Namespace, ts_ms: u64, mem_id: MemoryId) -> Vec<u8> {
     let mut buf = Vec::with_capacity(1 + ns.as_str().len() + 1 + 8 + 16);
     buf.push(PREFIX_NS);
@@ -109,15 +98,6 @@ pub fn ns_exact_prefix(ns: &Namespace) -> Vec<u8> {
     buf.push(PREFIX_NS);
     buf.extend_from_slice(ns.as_str().as_bytes());
     buf.push(0x00);
-    buf
-}
-
-#[must_use]
-pub fn ns_children_prefix(ns: &Namespace) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(1 + ns.as_str().len() + 1);
-    buf.push(PREFIX_NS);
-    buf.extend_from_slice(ns.as_str().as_bytes());
-    buf.push(b'/');
     buf
 }
 

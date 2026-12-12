@@ -71,8 +71,8 @@ impl NsStatsCounters {
             target.fetch_add(delta as u64, Ordering::Relaxed);
         } else {
             let sub = delta.unsigned_abs();
-            let _ = target.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(sub))
+            target.update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                v.saturating_sub(sub)
             });
         }
     }
@@ -151,6 +151,7 @@ pub struct HotGraphCache {
     nodes: DashMap<MemoryId, Arc<CompactNodeMeta>>,
     edges_out: DashMap<MemoryId, EdgeBucket>,
     edges_in: DashMap<MemoryId, EdgeBucket>,
+    edge_count: AtomicU64,
     epistemic: DashMap<MemoryId, NodeEpistemic>,
     ref_peers: DashMap<(u8, String), RefPeerBucket>,
     dedup_exact: DashMap<(u64, u64), Vec<MemoryId>>,
@@ -171,6 +172,7 @@ impl HotGraphCache {
             nodes: DashMap::new(),
             edges_out: DashMap::new(),
             edges_in: DashMap::new(),
+            edge_count: AtomicU64::new(0),
             epistemic: DashMap::new(),
             ref_peers: DashMap::new(),
             dedup_exact: DashMap::new(),
@@ -182,6 +184,11 @@ impl HotGraphCache {
     #[must_use]
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    #[must_use]
+    pub fn edge_count(&self) -> usize {
+        self.edge_count.load(Ordering::Relaxed) as usize
     }
 
     #[must_use]
@@ -363,6 +370,7 @@ impl HotGraphCache {
         if !inserted {
             return self.effective_state(edge.to, None);
         }
+        self.edge_count.fetch_add(1, Ordering::Relaxed);
 
         let (old_state, new_state) = {
             let mut epi = self.epistemic.entry(edge.to).or_default();

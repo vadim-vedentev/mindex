@@ -11,7 +11,10 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.94"
+rust-version = "1.100"
+
+[workspace.lints.cargo]
+unused_dependencies = "warn"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -47,7 +50,6 @@ postcard = { version = "1", features = ["use-std"] }
 ulid = { version = "1", features = ["serde"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 dashmap = "6"
-arc-swap = "1"
 chrono = { version = "0.4", features = ["serde"] }
 regex = "1"
 dirs = "6"
@@ -56,6 +58,5 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tempfile = "3"
-bytes = "1"
 tokio-util = { version = "0.7", features = ["codec"] }
 futures = "0.3"

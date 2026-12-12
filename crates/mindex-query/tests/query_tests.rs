@@ -650,3 +650,150 @@ async fn query_with_reference_overflow_scores_tags_and_refs_via_boosts()
     store.close().await?;
     Ok(())
 }
+
+#[test]
+fn parse_date_bound_handles_utf8_and_malformed_relative_offsets_without_panicking() {
+    for bad in [
+        "",
+        "   ",
+        "-",
+        "-d",
+        "-7€",
+        "-€",
+        "-7д",
+        "--7d",
+        "-+7d",
+        "-7x",
+        "-999999999999999999999d",
+    ] {
+        std::assert_matches!(
+            parse_date_bound(bad, false),
+            Err(QueryError::InvalidDate(_)),
+            "expected InvalidDate for {bad:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn as_of_pushdown_prevents_newer_starvation_and_normalizes_file_ref_filters()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = Arc::new(MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?);
+    let engine = QueryEngine::new(Arc::clone(&store));
+    let explicit = CaptureSource {
+        agent: None,
+        session_id: None,
+        mode: CaptureMode::Explicit,
+    };
+
+    // Seed one historical item anchored to src/db.rs.
+    let old = store
+        .remember(MemoryDraft {
+            summary: Some("Historical canary_asof_term db pool rule".to_owned()),
+            body: Some("Original connection pool sizing before refactor".to_owned()),
+            namespace: "asof/test".to_owned(),
+            kind: MemoryKind::Decision,
+            tags: vec!["sql".to_owned()],
+            references: vec![RefTarget::FileSpan {
+                path: "src/db.rs".to_owned(),
+                line_start: Some(1),
+                line_end: Some(10),
+            }],
+            source: explicit.clone(),
+            relations: vec![],
+        })
+        .await?;
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let cutoff_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    // Flood with 120 newer high-TF items matching the same query term so a non-pushed top-60 lexical
+    // scan would completely starve `old`.
+    for chunk_start in (0..120).step_by(30) {
+        let drafts = (chunk_start..chunk_start + 30)
+            .map(|i| MemoryDraft {
+                summary: Some(format!(
+                    "Newer canary_asof_term canary_asof_term sample {i}"
+                )),
+                body: Some("canary_asof_term canary_asof_term flood".to_owned()),
+                namespace: "asof/test".to_owned(),
+                kind: MemoryKind::Observation,
+                tags: vec!["sql".to_owned()],
+                references: vec![RefTarget::FileSpan {
+                    path: "src/db.rs".to_owned(),
+                    line_start: Some(20),
+                    line_end: Some(30),
+                }],
+                source: explicit.clone(),
+                relations: vec![],
+            })
+            .collect();
+        store.remember_batch(drafts).await?;
+    }
+    let future_neighbor = store
+        .remember(MemoryDraft {
+            summary: Some("Future unreferenced neighbor".to_owned()),
+            body: Some("Linked to old without src/db.rs reference".to_owned()),
+            namespace: "asof/test".to_owned(),
+            kind: MemoryKind::Observation,
+            tags: vec!["sql".to_owned()],
+            references: vec![],
+            source: explicit.clone(),
+            relations: vec![RelationDraft {
+                target_id: old.item.id,
+                kind: EdgeKind::RelatesTo,
+                rationale: None,
+            }],
+        })
+        .await?;
+    store.flush().await?;
+
+    // Historical as_of query must still recover `old` despite 120 newer higher-TF matches.
+    let hist = engine.query(MemoryQuery {
+        query: Some("canary_asof_term".to_owned()),
+        namespace: Some(Namespace::parse("asof/test")?),
+        as_of_ms: Some(cutoff_ms),
+        associate_depth: 0,
+        limit: 5,
+        ..MemoryQuery::default()
+    })?;
+    assert_eq!(hist.hits.len(), 1);
+    assert_eq!(hist.hits[0].card.id, old.item.id);
+
+    // Future seed_id queried at cutoff_ms must NOT leak past shared-ref peers.
+    let future_seed = engine.query(MemoryQuery {
+        seed_id: Some(future_neighbor.item.id),
+        as_of_ms: Some(cutoff_ms),
+        associate_depth: 2,
+        limit: 10,
+        ..MemoryQuery::default()
+    })?;
+    assert!(future_seed.hits.is_empty());
+
+    // Unnormalized FileSpan query + blank tag + associate_depth=1 still finds `old` as top hit,
+    // may activate peers sharing `src/db.rs`, and excludes `future_neighbor` (no `src/db.rs` ref).
+    let ref_norm = engine.query(MemoryQuery {
+        query: Some("Historical".to_owned()),
+        reference: Some(RefQuery {
+            kind: Some(RefTarget::KIND_FILE_SPAN),
+            value: "./src/../src/db.rs".to_owned(),
+        }),
+        tags: vec!["   ".to_owned(), "sql".to_owned()],
+        associate_depth: 1,
+        limit: 10,
+        ..MemoryQuery::default()
+    })?;
+    assert!(!ref_norm.hits.is_empty());
+    assert_eq!(ref_norm.hits[0].card.id, old.item.id);
+    assert!(
+        !ref_norm
+            .hits
+            .iter()
+            .any(|h| h.card.id == future_neighbor.item.id),
+        "neighbor without requested FileSpan reference must be filtered out"
+    );
+
+    store.close().await?;
+    Ok(())
+}

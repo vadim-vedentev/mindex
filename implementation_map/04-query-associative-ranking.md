@@ -21,13 +21,13 @@ Every query resolves through a single unified `MemoryQuery` pipeline regardless 
 ## 2. Two-Stage Retrieval & Spreading Activation
 
 ### Stage 1: Seed Candidate Generation
-1. Compute candidate set $C_{\text{lex}}$ from `Tantivy` + `HotDeltaBuffer` when `query` is present, pushing `namespace`, `kind`, exact `tags`, and `date` predicates directly into `search_lexical`.
-   - When BOTH `query` AND `reference` are supplied (`has_lexical && reference.is_some()`), widen the lexical candidate cap, strictly intersect with `scan_by_reference` (avoiding re-inserting non-lexical ref-only items), and evaluate uncovered `ref_ids` using `tokenize_code_ident` across `summary`, `tags`, `references`, and `body` weighted by canonical `BOOST_SUMMARY` (`2.5`), `BOOST_TAGS` (`2.0`), `BOOST_REFS` (`1.5`), and `BOOST_BODY` (`1.0`) when global lexical hits are crowded out by noise.
-2. If `query` is `None` and `seed_id` is `None`: adaptively probe `collect_filtered_seeds` from the most selective `KvBackend` index (`reference` -> `tags` + `namespace` -> `namespace` -> `date`), verifying all secondary non-reference filters in RAM (`matches_non_ref_filters`).
-3. If `seed_id` is supplied: inject `(seed_id, activation = 1.0)` directly; discovered neighbors still enforce explicit `namespace`, `kind`, `tags`, `date`, and `reference` filters during Stage 3.
+1. Compute `effective_date_to = min(date_to_ms, as_of_ms)` so newer records cannot starve historical `as_of` recall. Compute candidate set $C_{\text{lex}}$ from `Tantivy` + `HotDeltaBuffer` when `query` is present, pushing `namespace`, `kind`, exact `tags`, and `[date_from_ms, effective_date_to]` predicates directly into `search_lexical`.
+   - When BOTH `query` AND `reference` are supplied (`has_lexical && reference.is_some()`), normalize `FileSpan` paths, widen the lexical candidate cap, strictly intersect with `scan_by_reference` (reusing the scanned `ref_set` in Stage 3 so expanded neighbors also obey `reference`), and evaluate uncovered `ref_ids` using `tokenize_code_ident` across `summary`, `tags`, `references`, and `body` weighted by canonical `BOOST_SUMMARY` (`2.5`), `BOOST_TAGS` (`2.0`), `BOOST_REFS` (`1.5`), and `BOOST_BODY` (`1.0`) when global lexical hits are crowded out by noise.
+2. If `query` is `None` and `seed_id` is `None`: adaptively probe `collect_filtered_seeds` from the most selective `KvBackend` index (`reference` -> `tags` + `namespace` -> `namespace` -> `date`, bounded by `effective_date_to`), verifying all secondary non-reference filters in RAM (`matches_non_ref_filters`, ignoring empty/whitespace tags).
+3. If `seed_id` is supplied and existed at `as_of_ms`: inject `(seed_id, activation = 1.0)` directly; discovered neighbors still enforce explicit `namespace`, `kind`, `tags`, `date`, and `reference` filters during Stage 3.
 
 ### Stage 2: Associative Spreading Activation (`associate_depth`: default `1`, range `0..=3`)
-Starting from normalized initial activations $A_0(u) \in [0, 1]$ on seed nodes, propagate energy through `HotGraphCache` in bounded BFS frontier waves ($d = 1 \dots \text{associate\_depth}$), tracking a `closed` set and breaking recency/weight ties deterministically using timestamp order:
+Starting from normalized initial activations $A_0(u) \in [0, 1]$ on seed nodes, propagate energy through `HotGraphCache` in bounded BFS frontier waves ($d = 1 \dots \text{associate\_depth}$), tracking a `closed` set (never re-queuing closed nodes into `next_frontier`) and breaking recency/weight ties deterministically using timestamp order:
 
 $$A_{\text{next}}(v) = 1 - \big(1 - A_{\text{curr}}(v)\big)\big(1 - A_{\text{curr}}(u) \cdot \alpha \cdot w(\text{kind}(u \to v))\big)$$
 

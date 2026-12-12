@@ -314,8 +314,17 @@ impl RefTarget {
     pub const KIND_FILE_SPAN: u8 = 4;
     pub const KIND_URI: u8 = 5;
 
-    /// Normalizes path separators, git OID casing, and validates non-empty identifiers.
+    /// Normalizes path separators, git OID casing, rejects NUL bytes, and validates non-empty identifiers.
     pub fn normalize(self) -> Result<Self, CoreError> {
+        self.visit_text_fields(|s| {
+            if s.contains('\0') {
+                Err(CoreError::InvalidReference(
+                    "reference fields cannot contain NUL bytes".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        })?;
         match self {
             Self::Memory { id } => Ok(Self::Memory { id }),
             Self::GitObject {

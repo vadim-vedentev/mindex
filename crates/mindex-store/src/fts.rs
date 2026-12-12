@@ -194,6 +194,12 @@ impl FtsIndex {
         self.needs_rebuild
     }
 
+    /// Returns the number of committed documents currently visible to Tantivy readers.
+    #[must_use]
+    pub fn num_docs(&self) -> u64 {
+        self.reader.searcher().num_docs()
+    }
+
     pub async fn enqueue(&self, item: Arc<MemoryItem>, idempotent: bool) -> Result<(), StoreError> {
         self.tx
             .send(BatchMsg::Index(PendingEntry { item, idempotent }))
@@ -208,19 +214,6 @@ impl FtsIndex {
             .await
             .map_err(|_| StoreError::IndexerClosed)?;
         done_rx.await.map_err(|_| StoreError::IndexerClosed)?
-    }
-
-    /// Starts a streaming rebuild consuming batches from the returned channel sender.
-    pub fn start_rebuild(&self) -> Result<RebuildChannel, StoreError> {
-        let (chunk_tx, chunk_rx) = mpsc::channel(16);
-        let (done_tx, done_rx) = oneshot::channel();
-        self.tx
-            .try_send(BatchMsg::Rebuild {
-                rx: chunk_rx,
-                done: done_tx,
-            })
-            .map_err(|_| StoreError::IndexerClosed)?;
-        Ok((chunk_tx, done_rx))
     }
 
     /// Starts a streaming rebuild asynchronously waiting for channel capacity if needed.
@@ -470,6 +463,7 @@ struct BatcherState {
     hot_delta: Arc<HotDeltaBuffer>,
     commit_hook: CommitHook,
     pending: Vec<PendingEntry>,
+    batch_deadline: Option<tokio::time::Instant>,
     flush_waiters: Vec<oneshot::Sender<Result<(), StoreError>>>,
     shutdown_waiter: Option<oneshot::Sender<()>>,
 }
@@ -483,6 +477,12 @@ impl BatcherState {
     async fn handle_msg(&mut self, msg: Option<BatchMsg>) -> MsgOutcome {
         match msg {
             Some(BatchMsg::Index(entry)) => {
+                if self.batch_deadline.is_none() {
+                    self.batch_deadline = Some(
+                        tokio::time::Instant::now()
+                            + std::time::Duration::from_millis(MICRO_BATCH_TIMEOUT_MS),
+                    );
+                }
                 self.pending.push(entry);
                 MsgOutcome::Continue(self.pending.len() >= MICRO_BATCH_MAX)
             }
@@ -553,6 +553,9 @@ impl BatcherState {
                 self.hot_delta.evict_ids(&rebuilt_ids);
                 self.pending
                     .retain(|entry| !rebuilt_set.contains(&entry.item.id));
+                if self.pending.is_empty() {
+                    self.batch_deadline = None;
+                }
                 if !rebuilt_ids.is_empty()
                     && let Err(e) = (self.commit_hook)(rebuilt_ids).await
                 {
@@ -568,6 +571,7 @@ impl BatcherState {
     }
 
     async fn flush_pending(&mut self) -> bool {
+        self.batch_deadline = None;
         if !self.pending.is_empty() {
             let batch = std::mem::take(&mut self.pending);
             let writer = match self.writer.take() {
@@ -645,6 +649,7 @@ async fn run_batcher_loop(
         hot_delta,
         commit_hook,
         pending: Vec::with_capacity(MICRO_BATCH_MAX),
+        batch_deadline: None,
         flush_waiters: Vec::new(),
         shutdown_waiter: None,
     };
@@ -658,9 +663,14 @@ async fn run_batcher_loop(
                 MsgOutcome::Continue(flush) => flush,
                 MsgOutcome::Break => break,
             }
+        } else if !state.flush_waiters.is_empty() || state.shutdown_waiter.is_some() {
+            true
         } else {
-            let timer =
-                tokio::time::sleep(std::time::Duration::from_millis(MICRO_BATCH_TIMEOUT_MS));
+            let deadline = state.batch_deadline.unwrap_or_else(|| {
+                tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(MICRO_BATCH_TIMEOUT_MS)
+            });
+            let timer = tokio::time::sleep_until(deadline);
             tokio::pin!(timer);
             tokio::select! {
                 msg = rx.recv() => match msg {

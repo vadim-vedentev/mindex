@@ -9,9 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-arc-swap.workspace = true
 dashmap.workspace = true
-futures.workspace = true
 mindex-core.workspace = true
 postcard.workspace = true
 serde.workspace = true
@@ -21,7 +19,6 @@ tantivy.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-ulid.workspace = true
 xxhash-rust.workspace = true
 
 [dev-dependencies]

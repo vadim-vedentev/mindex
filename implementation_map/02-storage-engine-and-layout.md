@@ -78,9 +78,10 @@ All keys use big-endian/ASCII prefix separation inside `KvBackend`:
   - Background Tantivy micro-batcher commits pending docs with `PreparedCommit::set_payload`, deletes drained IDs idempotently (`delete_term(id)` + `add_document` under replay), evicts those exact committed IDs from `HotDeltaBuffer` via `evict_ids(&committed_ids)`, and deletes drained `0x0C` keys from KV (`0x0Ameta:tantivy_watermark` is only read as a legacy migration fallback, not updated on drain).
   - Using the explicit `0x0C` outbox instead of relying solely on sequential ULID ordering guarantees no items are skipped even when concurrent transactions finish out of ULID order.
 - **Schema Evolution & Crash Recovery:**
-  1. `open()` opens `SurrealKV` and `Tantivy`; if `FtsIndex::open` catches `TantivyError::SchemaError`, it recreates the FTS directory (`needs_rebuild = true`) and streams a full non-OOM rebuild from `0x01mem:` via `rebuild_fts()` (`META_SCHEMA_VERSION` versions the KV store independently).
-  2. Otherwise replays all `0x0Cftspend:` items (plus items above legacy `0x0Ameta:tantivy_watermark` if present) before serving queries.
-  3. Hydrates `HotGraphCache` via streaming scan of `0x01mem:` and `0x02edge:`.
+  1. `open()` opens `SurrealKV` and `Tantivy`; if `FtsIndex::open` catches `TantivyError::SchemaError`, it recreates the FTS directory (`needs_rebuild = true`).
+  2. Hydrates `HotGraphCache` via streaming scan of `0x01mem:` and `0x02edge:`.
+  3. If `needs_rebuild` is set OR `Tantivy` opened empty while persisted items exist (`hot_graph.node_count() > 0 && fts.num_docs() == 0`, e.g., deleted `fts/` directory), `open()` streams a full non-OOM rebuild from `0x01mem:` via `rebuild_fts()` (`META_SCHEMA_VERSION` versions the KV store independently).
+  4. Otherwise replays all `0x0Cftspend:` items (plus items above legacy `0x0Ameta:tantivy_watermark` if present) before serving queries.
 - **Streaming `import_jsonl` & `scrub()`:**
   - `import_jsonl` validates every line (via `validate_item_record` / `validate_edge_record`) upfront before writing any chunked batch transactions.
   - `scrub()` streams persisted `0x01mem:` and `0x02edge:` records, returning a `ScrubReport` (`scanned_items`, `scanned_edges`, `findings` for secret leaks via `scrub_item`/`scrub_edge`, structural payload violations via `validate_item_structure`, self-relations, and dangling `from`/`to` edge endpoints).

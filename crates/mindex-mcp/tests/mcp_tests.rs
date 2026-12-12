@@ -54,15 +54,29 @@ async fn post_mcp_http(
     name_hdr: Option<&str>,
     body: &Value,
 ) -> Result<(u16, Value)> {
+    post_mcp_http_with_headers(addr, &addr.to_string(), None, method_hdr, name_hdr, body).await
+}
+
+async fn post_mcp_http_with_headers(
+    addr: SocketAddr,
+    host_hdr: &str,
+    origin_hdr: Option<&str>,
+    method_hdr: &str,
+    name_hdr: Option<&str>,
+    body: &Value,
+) -> Result<(u16, Value)> {
     let payload = serde_json::to_vec(body)?;
     let mut req = format!(
         "POST /mcp HTTP/1.1\r\n\
-         Host: {addr}\r\n\
+         Host: {host_hdr}\r\n\
          Accept: application/json, text/event-stream\r\n\
          Content-Type: application/json\r\n\
          MCP-Protocol-Version: 2026-07-28\r\n\
          Mcp-Method: {method_hdr}\r\n"
     );
+    if let Some(origin) = origin_hdr {
+        req.push_str(&format!("Origin: {origin}\r\n"));
+    }
     if let Some(name) = name_hdr {
         req.push_str(&format!("Mcp-Name: {name}\r\n"));
     }
@@ -108,10 +122,7 @@ async fn post_mcp_http(
 
 fn decode_http_chunked(mut raw: &str) -> Result<String> {
     let mut out = String::new();
-    loop {
-        let Some((len_line, rest)) = raw.split_once("\r\n") else {
-            break;
-        };
+    while let Some((len_line, rest)) = raw.split_once("\r\n") {
         let len_hex = len_line.split(';').next().unwrap_or("").trim();
         let len = usize::from_str_radix(len_hex, 16)
             .with_context(|| format!("invalid chunk length: {len_hex}"))?;
@@ -542,6 +553,42 @@ async fn mcp_v2_2026_streamable_http_discover_tasks_and_mrtr() -> Result<()> {
         "res_item: {res_item}"
     );
     assert_eq!(res_item["result"]["cacheScope"], "private");
+    let item_json: Value = serde_json::from_str(
+        res_item["result"]["contents"][0]["text"]
+            .as_str()
+            .ok_or_else(|| anyhow!("missing mindex://memory text"))?,
+    )?;
+    assert!(item_json["item"].is_object());
+    assert!(
+        item_json.get("effective_state").is_none(),
+        "immutable 24h-cached resource must not embed mutable effective_state"
+    );
+
+    // Static mindex://stats resource reports live memory & edge counts with ttlMs=0.
+    let (status_stats, res_stats) = post_mcp_http(
+        addr,
+        "resources/read",
+        Some("mindex://stats"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "resources/read",
+            "params": {
+                "_meta": meta_2026(true),
+                "uri": "mindex://stats"
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(status_stats, 200);
+    assert_eq!(res_stats["result"]["ttlMs"], 0);
+    let stats_json: Value = serde_json::from_str(
+        res_stats["result"]["contents"][0]["text"]
+            .as_str()
+            .ok_or_else(|| anyhow!("missing mindex://stats text"))?,
+    )?;
+    assert_eq!(stats_json["total_memories"], 2);
+    assert_eq!(stats_json["total_edges"], 0);
 
     let uri_graph = format!("mindex://memory/{id1}/graph");
     let (status_graph, res_graph) = post_mcp_http(
@@ -899,11 +946,18 @@ async fn mcp_v2_path_containment_cursor_scrub_and_link_validation() -> Result<()
             .is_some_and(|n| n >= 5)
     );
 
-    // 5. HTTP path containment rejects paths escaping data_dir and permits contained paths.
+    // 5. HTTP snapshot containment rejects paths escaping `<data_dir>/snapshots/` (including live
+    // `kv/` and `fts/` files) and permits relative/absolute paths strictly inside `snapshots/`.
     let outside_abs = outside_dir.join("escape.jsonl");
+    let kv_abs = data_dir.join("kv/MANIFEST");
+    let fts_abs = data_dir.join("fts/meta.json");
     for bad_path in [
         outside_abs.display().to_string(),
+        kv_abs.display().to_string(),
+        fts_abs.display().to_string(),
         "../escape.jsonl".to_owned(),
+        "../kv/MANIFEST".to_owned(),
+        "../fts/meta.json".to_owned(),
     ] {
         let (_, denied) = post_mcp_http(
             addr,
@@ -945,7 +999,7 @@ async fn mcp_v2_path_containment_cursor_scrub_and_link_validation() -> Result<()
     )
     .await?;
     assert_eq!(allowed_export["result"]["isError"], false);
-    assert!(data_dir.join("snapshot.jsonl").is_file());
+    assert!(data_dir.join("snapshots").join("snapshot.jsonl").is_file());
 
     let (_, allowed_import) = post_mcp_http(
         addr,
@@ -964,6 +1018,167 @@ async fn mcp_v2_path_containment_cursor_scrub_and_link_validation() -> Result<()
     )
     .await?;
     assert_eq!(allowed_import["result"]["isError"], false);
+
+    // 6. HTTP Host & Origin DNS-rebinding guards reject foreign hosts/origins and permit loopback.
+    let disc_body = json!({
+        "jsonrpc": "2.0",
+        "id": 23,
+        "method": "server/discover",
+        "params": { "_meta": meta_2026(false) }
+    });
+    let (bad_host_status, bad_host_body) = post_mcp_http_with_headers(
+        addr,
+        "evil.example:8742",
+        None,
+        "server/discover",
+        None,
+        &disc_body,
+    )
+    .await?;
+    assert_eq!(bad_host_status, 403);
+    assert_eq!(bad_host_body["error"], "forbidden_host");
+
+    let (bad_origin_status, bad_origin_body) = post_mcp_http_with_headers(
+        addr,
+        &addr.to_string(),
+        Some("https://evil.example"),
+        "server/discover",
+        None,
+        &disc_body,
+    )
+    .await?;
+    assert_eq!(bad_origin_status, 403);
+    assert_eq!(bad_origin_body["error"], "forbidden_origin");
+
+    let (ok_origin_status, _) = post_mcp_http_with_headers(
+        addr,
+        &format!("localhost:{}", addr.port()),
+        Some("http://localhost:3000"),
+        "server/discover",
+        None,
+        &disc_body,
+    )
+    .await?;
+    assert_eq!(ok_origin_status, 200);
+
+    // 7. MRTR decline terminates cleanly instead of re-prompting, and atomic inline link creates
+    // anchor + edge in one transaction.
+    let (_, mrtr_declined) = post_mcp_http(
+        addr,
+        "tools/call",
+        Some("memory_link"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "memory_link",
+                "arguments": {
+                    "to_id": id0,
+                    "kind": "retracts",
+                    "rationale": "Declined retraction should not persist",
+                    "require_confirmation": true
+                },
+                "inputResponses": {
+                    "confirm_link": {
+                        "action": "decline"
+                    }
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(mrtr_declined["result"]["resultType"], "complete");
+    assert_eq!(
+        mrtr_declined["result"]["structuredContent"]["cancelled"],
+        true
+    );
+    assert_eq!(
+        mrtr_declined["result"]["structuredContent"]["reason"],
+        "user_declined"
+    );
+    assert_eq!(store.stats().total_memories, 5);
+    assert_eq!(store.stats().total_edges, 0);
+
+    let (_, inline_link) = post_mcp_http(
+        addr,
+        "tools/call",
+        Some("memory_link"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "memory_link",
+                "arguments": {
+                    "to_id": id0,
+                    "kind": "corroborates",
+                    "namespace": "http/sec",
+                    "rationale": "Verified via atomic inline anchor link",
+                    "references": [
+                        { "type": "file_span", "path": "crates/mindex-mcp/src/tools.rs" }
+                    ]
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(inline_link["result"]["isError"], false);
+    assert_eq!(
+        inline_link["result"]["structuredContent"]["target_new_state"]["status"],
+        "verified"
+    );
+    assert_eq!(store.stats().total_memories, 6);
+    assert_eq!(store.stats().total_edges, 1);
+
+    // 8. Request fan-out caps reject >64 memory_get ids and >64 memory_context active_files.
+    let too_many_ids: Vec<String> = (0..65).map(|_| id0.to_owned()).collect();
+    let (_, get_cap) = post_mcp_http(
+        addr,
+        "tools/call",
+        Some("memory_get"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 26,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "memory_get",
+                "arguments": { "ids": too_many_ids }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(get_cap["result"]["isError"], true);
+    assert_eq!(
+        get_cap["result"]["structuredContent"]["error"],
+        "invalid_batch_size"
+    );
+
+    let too_many_files: Vec<String> = (0..65).map(|i| format!("src/f{i}.rs")).collect();
+    let (_, ctx_cap) = post_mcp_http(
+        addr,
+        "tools/call",
+        Some("memory_context"),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 27,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(false),
+                "name": "memory_context",
+                "arguments": { "active_files": too_many_files }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(ctx_cap["result"]["isError"], true);
+    assert_eq!(
+        ctx_cap["result"]["structuredContent"]["error"],
+        "too_many_active_files"
+    );
 
     ct.cancel();
     http_task.await??;

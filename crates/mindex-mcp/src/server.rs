@@ -1,5 +1,11 @@
 use crate::{prompts, resources, tools};
-use axum::Router;
+use axum::{
+    Router,
+    extract::{Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
 use mindex_query::QueryEngine;
 use mindex_store::MemoryStore;
 use rmcp::{
@@ -232,8 +238,105 @@ impl ServerHandler for MindexServer {
     }
 }
 
-/// Builds an Axum [`Router`] mounting the Streamable HTTP `/mcp` service with stateless JSON-RPC support.
+#[derive(Clone, Default)]
+struct HttpGuardConfig {
+    extra_host: Option<Arc<str>>,
+}
+
+fn extract_authority_host(authority: &str) -> Option<&str> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if let Some(port) = after.strip_prefix(':') {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        } else if !after.is_empty() {
+            return None;
+        }
+        return Some(addr);
+    }
+    match trimmed.split_once(':') {
+        Some((host, port)) => {
+            if host.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(host)
+        }
+        None => Some(trimmed),
+    }
+}
+
+fn is_allowed_host(authority: &str, extra_host: Option<&str>) -> bool {
+    let Some(host) = extract_authority_host(authority) else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    if matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+    extra_host.is_some_and(|allowed| lower == allowed.to_ascii_lowercase())
+}
+
+fn is_allowed_origin(origin: &str, extra_host: Option<&str>) -> bool {
+    let trimmed = origin.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    is_allowed_host(authority, extra_host)
+}
+
+async fn enforce_http_host_and_origin(
+    State(cfg): State<HttpGuardConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let extra = cfg.extra_host.as_deref();
+    if let Some(host_val) = req.headers().get(header::HOST) {
+        let ok = host_val
+            .to_str()
+            .is_ok_and(|raw| is_allowed_host(raw, extra));
+        if !ok {
+            return (
+                StatusCode::FORBIDDEN,
+                r#"{"error":"forbidden_host","message":"Host header is not allowed"}"#,
+            )
+                .into_response();
+        }
+    }
+    if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+        let ok = origin_val
+            .to_str()
+            .is_ok_and(|raw| is_allowed_origin(raw, extra));
+        if !ok {
+            return (
+                StatusCode::FORBIDDEN,
+                r#"{"error":"forbidden_origin","message":"Origin header is not allowed"}"#,
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Builds an Axum [`Router`] mounting the Streamable HTTP `/mcp` service with stateless JSON-RPC
+/// support and loopback `Host`/`Origin` DNS-rebinding defense.
 pub fn build_http_router(server: MindexServer, cancellation_token: CancellationToken) -> Router {
+    build_http_router_with_guard(server, cancellation_token, HttpGuardConfig::default())
+}
+
+fn build_http_router_with_guard(
+    server: MindexServer,
+    cancellation_token: CancellationToken,
+    guard_cfg: HttpGuardConfig,
+) -> Router {
     let mut config =
         StreamableHttpServerConfig::default().with_cancellation_token(cancellation_token);
     config.legacy_session_mode = false;
@@ -243,7 +346,12 @@ pub fn build_http_router(server: MindexServer, cancellation_token: CancellationT
     let mcp_service =
         StreamableHttpService::new(move || Ok(server.clone()), session_manager, config);
 
-    Router::new().nest_service("/mcp", mcp_service)
+    Router::new()
+        .nest_service("/mcp", mcp_service)
+        .layer(middleware::from_fn_with_state(
+            guard_cfg,
+            enforce_http_host_and_origin,
+        ))
 }
 
 /// Serves MCP v2.x over Streamable HTTP until `cancellation_token` triggers.
@@ -253,7 +361,13 @@ pub async fn serve_http(
     cancellation_token: CancellationToken,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    let router = build_http_router(server, cancellation_token.clone());
+    let extra_host = (!addr.ip().is_loopback() && !addr.ip().is_unspecified())
+        .then(|| Arc::<str>::from(addr.ip().to_string()));
+    let router = build_http_router_with_guard(
+        server,
+        cancellation_token.clone(),
+        HttpGuardConfig { extra_host },
+    );
     axum::serve(listener, router)
         .with_graceful_shutdown(cancellation_token.cancelled_owned())
         .await

@@ -38,4 +38,14 @@ pub enum CoreError {
 
     #[error("self-referential relation is not allowed on memory {0}")]
     SelfRelation(MemoryId),
+
+    #[error("edge rationale length {len} bytes exceeds hard limit of {max} bytes")]
+    RationaleTooLong { len: usize, max: usize },
+
+    #[error("metadata field '{field}' length {len} bytes exceeds hard limit of {max} bytes")]
+    MetadataTooLong {
+        field: &'static str,
+        len: usize,
+        max: usize,
+    },
 }

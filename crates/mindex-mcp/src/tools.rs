@@ -1,7 +1,7 @@
 use chrono::Utc;
 use mindex_core::{
-    CaptureMode, CaptureSource, EdgeKind, MemoryDraft, MemoryId, MemoryKind, Namespace, RefTarget,
-    RelationDraft, SOFT_BODY_BYTES,
+    CaptureMode, CaptureSource, EdgeKind, MAX_RATIONALE_BYTES, MAX_SESSION_ID_BYTES, MemoryDraft,
+    MemoryId, MemoryKind, Namespace, RefTarget, RelationDraft, SOFT_BODY_BYTES, scan_secrets,
 };
 use mindex_query::{
     ContextRequest, DetailLevel, MemoryQuery, QueryEngine, QueryError, RefQuery, StatusFilter,
@@ -23,7 +23,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+const MAX_GET_IDS: usize = 64;
+const MAX_ACTIVE_FILES: usize = 64;
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -303,8 +306,14 @@ fn decode_args<T: for<'de> Deserialize<'de>>(
         .map_err(|err| McpError::invalid_params(format!("invalid tool arguments: {err}"), None))
 }
 
-/// Returns the 7 MCP tool definitions with JSON Schema `2020-12` schemas and behavioral hints.
+static TOOL_DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(build_tool_definitions);
+
+/// Returns the 7 cached MCP tool definitions with JSON Schema `2020-12` schemas and behavioral hints.
 pub fn tool_definitions() -> Vec<Tool> {
+    TOOL_DEFINITIONS.clone()
+}
+
+fn build_tool_definitions() -> Vec<Tool> {
     let make_tool = |name: &'static str,
                      title: &'static str,
                      description: &'static str,
@@ -516,6 +525,13 @@ async fn handle_get(
             "message": "at least one memory id must be provided",
         })));
     }
+    if raw_ids.len() > MAX_GET_IDS {
+        return Ok(CallToolResult::structured_error(json!({
+            "error": "invalid_batch_size",
+            "message": format!("ids must contain at most {MAX_GET_IDS} memory ids"),
+            "count": raw_ids.len(),
+        })));
+    }
 
     let mut ids = Vec::with_capacity(raw_ids.len());
     for raw in raw_ids {
@@ -637,14 +653,20 @@ async fn handle_query(
     Ok(CallToolResult::structured(val).with_meta(Some(cache_meta(0, "private"))))
 }
 
-fn confirm_mrtr_satisfied(responses: Option<&InputResponses>) -> bool {
+enum MrtrDecision {
+    Missing,
+    Accepted,
+    Declined,
+}
+
+fn evaluate_mrtr_confirmation(responses: Option<&InputResponses>) -> MrtrDecision {
     let Some(map) = responses else {
-        return false;
+        return MrtrDecision::Missing;
     };
     let Some(entry) = map.get("confirm_link") else {
-        return false;
+        return MrtrDecision::Missing;
     };
-    entry
+    let accepted = entry
         .get("action")
         .and_then(Value::as_str)
         .is_some_and(|a| a == "accept")
@@ -652,7 +674,12 @@ fn confirm_mrtr_satisfied(responses: Option<&InputResponses>) -> bool {
             .get("content")
             .and_then(|c| c.get("confirm"))
             .and_then(Value::as_bool)
-            .unwrap_or(false)
+            .unwrap_or(false);
+    if accepted {
+        MrtrDecision::Accepted
+    } else {
+        MrtrDecision::Declined
+    }
 }
 
 async fn handle_link(
@@ -664,7 +691,7 @@ async fn handle_link(
     let edge_kind = args.kind;
     let session_id = extract_session_id(args.session_id.as_deref(), params.meta.as_ref());
 
-    // Validate source arguments BEFORE existence checks or MRTR elicitation.
+    // Validate source arguments, bounds, and secrets BEFORE existence checks or MRTR elicitation.
     let parsed_from = args.from_id.as_deref().map(parse_memory_id).transpose()?;
     if parsed_from == Some(to_id) {
         return Ok(CallToolResult::structured_error(json!({
@@ -679,6 +706,42 @@ async fn handle_link(
             "message": "references can only be supplied when creating an inline anchor memory (omit from_id)",
         }))
         .into());
+    }
+    if let Some(ref rat) = args.rationale {
+        if rat.len() > MAX_RATIONALE_BYTES {
+            return Ok(CallToolResult::structured_error(json!({
+                "error": "link_rejected",
+                "message": format!(
+                    "edge rationale length {} bytes exceeds hard limit of {} bytes",
+                    rat.len(),
+                    MAX_RATIONALE_BYTES
+                ),
+            }))
+            .into());
+        }
+        if let Err(err) = scan_secrets(rat) {
+            return Ok(CallToolResult::structured_error(json!({
+                "error": "link_rejected",
+                "message": err.to_string(),
+            }))
+            .into());
+        }
+    }
+    if let Some(ref sid) = session_id {
+        if sid.len() > MAX_SESSION_ID_BYTES || sid.contains('\0') {
+            return Ok(CallToolResult::structured_error(json!({
+                "error": "link_rejected",
+                "message": format!("session_id is invalid or exceeds {MAX_SESSION_ID_BYTES} bytes"),
+            }))
+            .into());
+        }
+        if let Err(err) = scan_secrets(sid) {
+            return Ok(CallToolResult::structured_error(json!({
+                "error": "link_rejected",
+                "message": err.to_string(),
+            }))
+            .into());
+        }
     }
     let validated_inline_anchor = if parsed_from.is_none() {
         let Some(rationale) = args
@@ -719,61 +782,91 @@ async fn handle_link(
     }
     let target_state = store.effective_state(to_id, None);
 
-    if args.require_confirmation && !confirm_mrtr_satisfied(params.input_responses.as_ref()) {
-        let mut requests = BTreeMap::new();
-        let schema = ElicitationSchema::builder()
-            .required_bool("confirm")
-            .build()
-            .map_err(|e| McpError::internal_error(e, None))?;
-        let prompt_msg = format!(
-            "Confirm adding {:?} assertion targeting memory {} (current state: {:?})",
-            edge_kind, to_id, target_state
-        );
-        let elicit = ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
-            meta: None,
-            message: prompt_msg,
-            requested_schema: schema,
-        });
-        requests.insert("confirm_link".to_owned(), InputRequest::Elicitation(elicit));
-        return Ok(CallToolResponse::InputRequired(
-            InputRequiredResult::from_input_requests(requests),
-        ));
+    if args.require_confirmation {
+        match evaluate_mrtr_confirmation(params.input_responses.as_ref()) {
+            MrtrDecision::Missing => {
+                let mut requests = BTreeMap::new();
+                let schema = ElicitationSchema::builder()
+                    .required_bool("confirm")
+                    .build()
+                    .map_err(|e| McpError::internal_error(e, None))?;
+                let prompt_msg = format!(
+                    "Confirm adding {:?} assertion targeting memory {} (current state: {:?})",
+                    edge_kind, to_id, target_state
+                );
+                let elicit = ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
+                    meta: None,
+                    message: prompt_msg,
+                    requested_schema: schema,
+                });
+                requests.insert("confirm_link".to_owned(), InputRequest::Elicitation(elicit));
+                return Ok(CallToolResponse::InputRequired(
+                    InputRequiredResult::from_input_requests(requests),
+                ));
+            }
+            MrtrDecision::Declined => {
+                return Ok(CallToolResult::structured(json!({
+                    "cancelled": true,
+                    "reason": "user_declined",
+                    "to_id": to_id,
+                    "kind": edge_kind,
+                }))
+                .into());
+            }
+            MrtrDecision::Accepted => {}
+        }
     }
 
-    let from_id = match parsed_from {
-        Some(fid) => fid,
-        None => {
-            let Some((rationale_owned, ns_owned)) = validated_inline_anchor else {
-                return Err(McpError::internal_error(
-                    "inline anchor validation missing".to_owned(),
-                    None,
-                ));
-            };
-            let draft = MemoryDraft {
-                summary: None,
-                body: Some(rationale_owned),
-                namespace: ns_owned,
-                kind: MemoryKind::Observation,
-                tags: Vec::new(),
-                references: args.references,
-                source: CaptureSource {
-                    agent: None,
-                    session_id: session_id.clone(),
-                    mode: CaptureMode::Explicit,
-                },
-                relations: Vec::new(),
-            };
-            match store.remember(draft).await {
-                Ok(outcome) => outcome.item.id,
-                Err(err) => {
-                    return Ok(CallToolResult::structured_error(json!({
-                        "error": "inline_anchor_failed",
-                        "message": err.to_string(),
-                    }))
-                    .into());
-                }
+    let Some(from_id) = parsed_from else {
+        let Some((rationale_owned, ns_owned)) = validated_inline_anchor else {
+            return Err(McpError::internal_error(
+                "inline anchor validation missing".to_owned(),
+                None,
+            ));
+        };
+        let draft = MemoryDraft {
+            summary: None,
+            body: Some(rationale_owned),
+            namespace: ns_owned,
+            kind: MemoryKind::Observation,
+            tags: Vec::new(),
+            references: args.references,
+            source: CaptureSource {
+                agent: None,
+                session_id: session_id.clone(),
+                mode: CaptureMode::Explicit,
+            },
+            relations: vec![RelationDraft {
+                target_id: to_id,
+                kind: edge_kind,
+                rationale: args.rationale,
+            }],
+        };
+        return match store.remember(draft).await {
+            Ok(outcome) => {
+                let Some(edge_id) = outcome.edges_created.first().copied() else {
+                    return Err(McpError::internal_error(
+                        "atomic inline anchor missing created edge id".to_owned(),
+                        None,
+                    ));
+                };
+                let target_new_state = store.effective_state(to_id, None);
+                Ok(CallToolResult::structured(json!({
+                    "edge_id": edge_id,
+                    "from_id": outcome.item.id,
+                    "to_id": to_id,
+                    "kind": edge_kind,
+                    "created_at_ms": edge_id.timestamp_ms(),
+                    "target_new_state": target_new_state,
+                }))
+                .into())
             }
-        }
+            Err(err) => Ok(CallToolResult::structured_error(json!({
+                "error": "inline_anchor_failed",
+                "message": err.to_string(),
+            }))
+            .into()),
+        };
     };
 
     match store
@@ -802,6 +895,13 @@ async fn handle_context(
     params: CallToolRequestParams,
 ) -> Result<CallToolResult, McpError> {
     let args: ContextArgs = decode_args(&params)?;
+    if args.active_files.len() > MAX_ACTIVE_FILES {
+        return Ok(CallToolResult::structured_error(json!({
+            "error": "too_many_active_files",
+            "message": format!("active_files must contain at most {MAX_ACTIVE_FILES} paths"),
+            "count": args.active_files.len(),
+        })));
+    }
     let namespace = match args.namespace.as_deref() {
         Some(raw) => {
             Some(Namespace::parse(raw).map_err(|e| McpError::invalid_params(e.to_string(), None))?)
@@ -905,7 +1005,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 fn resolve_maintain_path(
-    store: &MemoryStore,
+    data_dir: &Path,
     raw_path: Option<&str>,
     allow_external_paths: bool,
     action_label: &str,
@@ -926,19 +1026,36 @@ fn resolve_maintain_path(
         return Ok(PathBuf::from(trimmed));
     }
 
-    let data_dir = store.stats().data_dir;
-    let base = std::fs::canonicalize(&data_dir).map_err(|err| {
+    let base = std::fs::canonicalize(data_dir).map_err(|err| {
         CallToolResult::structured_error(json!({
             "error": "invalid_data_dir",
-            "message": format!("failed to canonicalize data_dir {data_dir}: {err}"),
+            "message": format!("failed to canonicalize data_dir {}: {err}", data_dir.display()),
         }))
     })?;
+
+    // Confine HTTP snapshots strictly inside `<data_dir>/snapshots/` so live `kv/`, `fts/`,
+    // `mindex.lock`, and `mindex.sock` files can never be overwritten or read.
+    let snapshots_base = base.join("snapshots");
+    if std::fs::symlink_metadata(&snapshots_base).is_ok() {
+        let canon_snap = std::fs::canonicalize(&snapshots_base).map_err(|_| {
+            CallToolResult::structured_error(json!({
+                "error": "path_outside_data_dir",
+                "message": "snapshots directory inside data_dir could not be verified",
+            }))
+        })?;
+        if !canon_snap.starts_with(&base) || canon_snap == base {
+            return Err(CallToolResult::structured_error(json!({
+                "error": "path_outside_data_dir",
+                "message": "snapshots directory resolves outside data_dir",
+            })));
+        }
+    }
 
     let raw = Path::new(trimmed);
     let candidate = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
-        base.join(raw)
+        snapshots_base.join(raw)
     };
     let normalized = normalize_lexical(&candidate);
 
@@ -959,7 +1076,7 @@ fn resolve_maintain_path(
     let canon_ancestor = std::fs::canonicalize(cur).map_err(|_| {
         CallToolResult::structured_error(json!({
             "error": "path_outside_data_dir",
-            "message": "external file paths are disabled on this transport; path could not be verified inside data_dir",
+            "message": "external file paths are disabled on this transport; path could not be verified inside data_dir/snapshots",
         }))
     })?;
     let mut resolved = canon_ancestor;
@@ -967,13 +1084,33 @@ fn resolve_maintain_path(
         resolved.push(comp);
     }
 
-    if !resolved.starts_with(&base) || resolved == base {
+    if !resolved.starts_with(&snapshots_base) || resolved == snapshots_base {
         return Err(CallToolResult::structured_error(json!({
             "error": "path_outside_data_dir",
-            "message": "external file paths are disabled on this transport; path must resolve strictly inside data_dir",
+            "message": "external file paths are disabled on this transport; path must resolve strictly inside data_dir/snapshots",
         })));
     }
     Ok(resolved)
+}
+
+async fn resolve_maintain_path_async(
+    store: &Arc<MemoryStore>,
+    path: Option<&str>,
+    allow_external_paths: bool,
+    action_label: &'static str,
+) -> Result<Result<PathBuf, CallToolResult>, McpError> {
+    let data_dir = store.data_dir().to_path_buf();
+    let raw_owned = path.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        resolve_maintain_path(
+            &data_dir,
+            raw_owned.as_deref(),
+            allow_external_paths,
+            action_label,
+        )
+    })
+    .await
+    .map_err(|e| McpError::internal_error(format!("resolve_maintain_path task failed: {e}"), None))
 }
 
 async fn run_maintain_action(
@@ -1019,11 +1156,17 @@ async fn run_maintain_action(
             })))
         }
         MaintainAction::ExportJsonl => {
-            let resolved =
-                match resolve_maintain_path(store, path, allow_external_paths, "export_jsonl") {
-                    Ok(p) => p,
-                    Err(err_res) => return Ok(err_res),
-                };
+            let resolved = match resolve_maintain_path_async(
+                store,
+                path,
+                allow_external_paths,
+                "export_jsonl",
+            )
+            .await?
+            {
+                Ok(p) => p,
+                Err(err_res) => return Ok(err_res),
+            };
             let s = Arc::clone(store);
             let export_path = resolved.clone();
             let exported = tokio::task::spawn_blocking(move || s.export_jsonl(&export_path))
@@ -1037,11 +1180,17 @@ async fn run_maintain_action(
             })))
         }
         MaintainAction::ImportJsonl => {
-            let resolved =
-                match resolve_maintain_path(store, path, allow_external_paths, "import_jsonl") {
-                    Ok(p) => p,
-                    Err(err_res) => return Ok(err_res),
-                };
+            let resolved = match resolve_maintain_path_async(
+                store,
+                path,
+                allow_external_paths,
+                "import_jsonl",
+            )
+            .await?
+            {
+                Ok(p) => p,
+                Err(err_res) => return Ok(err_res),
+            };
             let (memories, edges) = store
                 .import_jsonl(&resolved)
                 .await

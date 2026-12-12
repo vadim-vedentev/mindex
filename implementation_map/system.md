@@ -11,19 +11,19 @@
 
 ### Actors & Entrypoints
 - **MCP Clients** (IDE assistants, CLI agents) communicating via JSON-RPC over `stdio` or Streamable HTTP (`axum 0.8.9`) using `rmcp 3.10.0` (MCP `2026-07-28`, backward-compatible with `2025-11-25`).
-- **CLI Operators** invoking `mindex-mcp` subcommands (`serve`, `export`, `import`, `rebuild-fts`).
+- **CLI Operators** invoking `mindex` subcommands (`stdio`, `serve`, `inspect`, `export`, `import`, `rebuild-fts`).
 - **Peer `mindex` Processes** sharing the same data directory (`resolve_data_dir`, including `./.mindex` CWD auto-detection) via the transparent Unix Domain Socket (UDS) auto-broker (`mindex.lock` / `mindex.sock` in `mindex-mcp`).
 
 ### System & Storage Boundaries
 - **Authoritative Local Store:** Embedded `SurrealKV 1.4.0` holding append-only primary memory items (`0x01`), edge assertions (`0x02`), and composite secondary indexes inside `<data_dir>`.
 - **Derived Lexical Store:** Embedded `Tantivy 0.27.0` BM25 index synced asynchronously via the persistent `0x0C` (`PREFIX_FTS_PENDING`) outbox and rebuildable at any time from `SurrealKV`.
-- **Ephemeral Hot Memory:** Lock-free in-process `HotGraphCache` (graph adjacency, recent ref peers, exact/SimHash dedup sets, per-namespace stats) and `HotDeltaBuffer` (recent uncommitted lexical postings for immediate read-your-writes).
+- **Ephemeral Hot Memory:** Sharded-`RwLock` (`DashMap`) in-process `HotGraphCache` (graph adjacency, recent ref peers, exact/SimHash dedup sets, per-namespace stats) and `HotDeltaBuffer` (recent uncommitted lexical postings for immediate read-your-writes).
 
 ### Trust & Security Boundaries
-- **Ingress Content Guardrails:** All drafts and imported records pass structural bounds checking and regex-based secret detection (`scan_secrets`) before persistence.
+- **Ingress Content Guardrails:** All drafts, edge assertions, metadata (`session_id`, `agent`, `rationale`), and imported records pass structural bounds checking, NUL-byte validation, and `RegexSet` secret detection (`scan_secrets`) before persistence.
 - **No Unbounded Inline Blobs:** Heavy artifacts (files, commits, URLs, symbols) are stored as typed `RefTarget` pointers rather than full inline payloads.
-- **Transport Hygiene:** In `stdio` MCP mode, `stdout` is strictly reserved for MCP JSON-RPC frames; all structured diagnostics route through `tracing` to `stderr`. HTTP transport enforces host/path containment.
-- **Compile-Time Safety Guarantees:** Workspace lints set `unsafe_code = "forbid"` and deny `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, and `clippy::todo`.
+- **Transport Hygiene:** In `stdio` MCP mode, `stdout` is strictly reserved for MCP JSON-RPC frames; all structured diagnostics route through `tracing` to `stderr`. HTTP transport enforces loopback `Host`/`Origin` validation and confines JSONL snapshots strictly inside `<data_dir>/snapshots/`.
+- **Compile-Time Safety Guarantees:** Workspace lints set `unsafe_code = "forbid"`, deny `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, and `clippy::todo`, and enforce `cargo::unused_dependencies`.
 
 ### Explicit Non-Goals
 - Multi-host distributed consensus or remote database replication.
@@ -69,16 +69,16 @@ flowchart LR
     Store --> FTS["Tantivy 0.27.0 (Derived BM25)"]
 ```
 
-| Crate | Primary Responsibility | Spec |
-| :--- | :--- | :--- |
-| `mindex-core` | Domain types (`MemoryId`, `MemoryItem`, `EdgeAssertion`, `RefTarget`), epistemic folding (`EffectiveState`), tokenization, SimHash, secret scanner, validation & boosts | [`01-memory-model-and-systematic.md`](01-memory-model-and-systematic.md) |
-| `mindex-store` | `SurrealKV` backend, conflict-free key encoding, `postcard` codecs, `HotGraphCache`, `HotDeltaBuffer`, `FtsIndex` outbox pipeline, `export`/`import`/`scrub` | [`02-storage-engine-and-layout.md`](02-storage-engine-and-layout.md), [`03-concurrency-and-ipc.md`](03-concurrency-and-ipc.md) |
-| `mindex-query` | Two-stage lexical + structural seed retrieval, noisy-OR spreading activation, supersession & `as_of` folding, recency/trust ranking, token-budget packing | [`04-query-associative-ranking.md`](04-query-associative-ranking.md) |
-| `mindex-mcp` | `rmcp 3.10.0` server (7 tools, 5 resource templates, 3 prompts, MRTR tasks), UDS auto-broker & failover, CLI runner, benchmarks | [`05-mcp-v2-api-and-agent-capture.md`](05-mcp-v2-api-and-agent-capture.md) |
+| Crate | Primary Responsibility | Must NOT Do (Seam Rule) | Spec |
+| :--- | :--- | :--- | :--- |
+| `mindex-core` | Domain types (`MemoryId`, `MemoryItem`, `EdgeAssertion`, `RefTarget`), epistemic folding (`EffectiveState`), tokenization, SimHash, `RegexSet` secret scanner, validation & boosts | No filesystem, storage engine, async runtime, or transport dependencies | [`01-memory-model-and-systematic.md`](01-memory-model-and-systematic.md) |
+| `mindex-store` | `SurrealKV` backend, conflict-free key encoding, `postcard` codecs, `HotGraphCache`, `HotDeltaBuffer`, `FtsIndex` outbox pipeline, `export`/`import`/`scrub` | No MCP wire types or query-ranking policy | [`02-storage-engine-and-layout.md`](02-storage-engine-and-layout.md), [`03-concurrency-and-ipc.md`](03-concurrency-and-ipc.md) |
+| `mindex-query` | Two-stage lexical + structural seed retrieval, noisy-OR spreading activation, supersession & `as_of` folding, recency/trust ranking, token-budget packing | No direct KV byte encoding or transport concerns | [`04-query-associative-ranking.md`](04-query-associative-ranking.md) |
+| `mindex-mcp` | `rmcp 3.10.0` server (7 tools, 5 resource templates + `mindex://stats`, 3 prompts, MRTR, tasks), HTTP `Host`/`Origin` + snapshot guards, UDS auto-broker & failover, CLI runner, benchmarks | No duplicate domain validation or raw KV access | [`05-mcp-v2-api-and-agent-capture.md`](05-mcp-v2-api-and-agent-capture.md) |
 
 ### Core Data Flows
-- **Write Path (`remember` / `remember_batch`):** Validate draft & scan secrets (`mindex-core`) -> acquire `ns`-hash stripe mutex for exact/SimHash deduplication against `HotGraphCache` -> commit `0x01`–`0x08` + `0x0C` outbox entries in `SurrealKV` -> insert into `HotGraphCache` and `HotDeltaBuffer` -> return immediately -> background worker commits Tantivy batch, evicts committed IDs (`evict_ids`), and prunes `0x0C`.
-- **Query Path (`query`):** Union lexical seeds from `HotDeltaBuffer` and `Tantivy` + structural seeds from `HotGraphCache` (falling back to KV prefix scans when buckets exceed cache caps) -> 2-hop noisy-OR spreading activation -> batch `get_many` item & edge fetch -> epistemic folding (`as_of` aware) & supersession chain gathering -> composite scoring (`0.50*act + 0.30*rec + 0.20*trust` / lexical weights) -> cursor pagination & greedy token packing.
+- **Write Path (`remember` / `remember_batch`):** Validate draft, metadata bounds & scan secrets (`mindex-core`) -> acquire `ns`-hash stripe mutex for `CaptureMode::Auto` exact/SimHash deduplication against `HotGraphCache` -> commit `0x01`–`0x08` + `0x0C` outbox entries in `SurrealKV` -> insert into `HotGraphCache` and `HotDeltaBuffer` -> return immediately -> background worker commits Tantivy batch on fixed deadline (`50ms` from first pending item or `256` items), evicts committed IDs (`evict_ids`), and prunes `0x0C`.
+- **Query Path (`query`):** Push `namespace`/`kind`/`tags`/`date` (bounded by `as_of`) into lexical (`HotDeltaBuffer` + `Tantivy`) and structural index seeds -> bounded BFS noisy-OR spreading activation (default `associate_depth = 1`, `0..=3`) -> Stage 3 `as_of` + `follow_supersedes` + explicit filter resolution -> composite scoring (`0.45*bm25 + 0.30*act + 0.15*rec + 0.10*trust` / non-lexical `0.50*act + 0.30*rec + 0.20*trust`) + cursor filtering -> RAM `MemoryCard` projection (`Cards`) or conditional `get_many` / `get_edge_details_many` (`Hybrid`/`Full`) + greedy `max_tokens` packing.
 
 ---
 
@@ -86,8 +86,8 @@ flowchart LR
 
 | Target | Design Goal | Current Observed | Verification Source |
 | :--- | :--- | :--- | :--- |
-| Workspace test pass rate | 100% passing, 0 skipped/ignored | 35 passed, 0 failed (`core_tests`: 10, `store_tests`: 12, `query_tests`: 5, `broker_tests`: 4, `mcp_tests`: 4) | `cargo test --workspace --offline` |
-| Static safety & formatting | 0 clippy warnings (`-D warnings`), 0 fmt diffs | 0 warnings, 0 formatting diffs | `cargo clippy --workspace --all-targets --offline -- -D warnings` & `cargo fmt --all -- --check` |
+| Workspace test pass rate | 100% passing, 0 skipped/ignored | 41 passed, 0 failed (`mindex-core` unit: 1, `core_tests`: 11, `store_tests`: 14, `query_tests`: 7, `broker_tests`: 4, `mcp_tests`: 4) — `rustc 1.100.1`, `2026-12-12` | `cargo test --workspace --offline` |
+| Static safety & formatting | 0 clippy/cargo warnings (`-D warnings`), 0 fmt diffs | 0 warnings (including `cargo::unused_dependencies`), 0 formatting diffs — `rustc 1.100.1`, `2026-12-12` | `cargo clippy --workspace --all-targets --offline -- -D warnings` & `cargo fmt --all -- --check` |
 | Parallel writes (`eventual`, 800 items) | Sub-ms latency & high burst throughput | `14,624.3` / `43,047.3` / `54,100.4` / `57,965.0` ops/s (`1`/`4`/`8`/`16` tasks); `0.10ms` p50 / `0.50ms` p99 (`8` tasks) | `cargo run -p mindex-mcp --example bench --release --offline` |
 | Parallel writes (`immediate`, 200 items, 8 tasks) | Sub-ms durable write commit | `55,287.8` ops/s; `0.11ms` p50 / `0.36ms` p99 | `cargo run -p mindex-mcp --example bench --release --offline` |
 | Lock-free point lookups (`get`, 1,000 nodes, 20k ops) | Microsecond read latency scaling across tasks | `829,021.3` / `1,798,921.9` / `2,266,967.6` / `3,058,045.1` ops/s (`1`/`4`/`8`/`16` tasks); `2.0us` p50 / `2.0us` p99 (`8` tasks) | `cargo run -p mindex-mcp --example bench --release --offline` |
@@ -113,7 +113,7 @@ flowchart LR
 
 - **Concurrent Delta Eviction Race:** Using a global monotonic `generation` watermark across asynchronous tasks risks prematurely evicting an out-of-order `HotDeltaBuffer` entry if a higher-generation item commits to Tantivy first. *Mitigation:* Track and evict exact committed `MemoryId` batches (`evict_ids(&committed_ids)`).
 - **Crash Between KV Commit and Tantivy Commit:** Could leave `Tantivy` behind `SurrealKV`. *Mitigation:* Atomic write of `0x0C` outbox keys alongside primary items; `MemoryStore::open()` replays unpruned `0x0C` keys into `HotDeltaBuffer` + `FtsIndex`.
-- **Schema Drift or Corrupted Derived Index:** Opening an existing data directory with an evolved `Tantivy` schema raises `TantivyError::SchemaError`. *Mitigation:* `FtsIndex::open_or_create()` automatically recreates the index directory and `MemoryStore::open()` triggers a full rebuild from `SurrealKV` (`0x01`); operators can also run `rebuild-fts` / `memory_maintain`.
+- **Schema Drift, Missing or Corrupted Derived Index:** Opening an existing data directory with an evolved `Tantivy` schema (`TantivyError::SchemaError`) or a missing/wiped `fts/` directory while `SurrealKV` holds persisted items (`node_count > 0 && fts.num_docs() == 0`) triggers automatic streaming rebuild from `SurrealKV` (`0x01`); operators can also run `rebuild-fts` / `memory_maintain`.
 - **Dangling Edges or Secret Leakage via Import / Bugs:** Bad imports or bugs could introduce secrets, malformed bounds, or broken graph links. *Mitigation:* Ingress guardrails (`validate_item_record`, `validate_edge_record`, `scan_secrets`) and full-snapshot `MemoryStore::scrub()` auditing secrets, structural validity, self-relations, and dangling endpoints.
 - **Process Lock Contention / Owner Crash:** Multiple CLI/MCP clients on the same `<data_dir>` contend on the `SurrealKV` lock. *Mitigation:* `mindex.lock` / `mindex.sock` broker election with client retries and idempotency keys for failover.
 - **Observability:** Structured `tracing` diagnostics emitted to `stderr` (never `stdout` in `stdio` mode); live store metrics (item/edge counts, namespace stats, delta buffer sizes) exposed via `memory_maintain` and `mindex://stats`.

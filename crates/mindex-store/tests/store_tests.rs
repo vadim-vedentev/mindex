@@ -966,3 +966,107 @@ async fn scrub_reports_secrets_invalid_payloads_and_dangling_edges() -> Result<(
     reopened.close().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleted_fts_auto_rebuilds_on_open_and_tracks_edge_stats() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?;
+    let first = store
+        .remember(MemoryDraft {
+            summary: Some("Persisted primary node for deleted FTS test".to_owned()),
+            body: Some("unique_auto_fts_recovery_token alpha".to_owned()),
+            namespace: "recovery/auto".to_owned(),
+            kind: MemoryKind::Fact,
+            tags: vec![],
+            references: vec![],
+            source: CaptureSource {
+                agent: None,
+                session_id: None,
+                mode: CaptureMode::Explicit,
+            },
+            relations: vec![],
+        })
+        .await?;
+    let _second = store
+        .remember(MemoryDraft {
+            summary: Some("Linked refinement node".to_owned()),
+            body: Some("unique_auto_fts_recovery_token beta".to_owned()),
+            namespace: "recovery/auto".to_owned(),
+            kind: MemoryKind::Decision,
+            tags: vec![],
+            references: vec![],
+            source: CaptureSource {
+                agent: None,
+                session_id: None,
+                mode: CaptureMode::Explicit,
+            },
+            relations: vec![RelationDraft {
+                target_id: first.item.id,
+                kind: EdgeKind::Refines,
+                rationale: Some("adds detail".to_owned()),
+            }],
+        })
+        .await?;
+    assert_eq!(store.stats().total_memories, 2);
+    assert_eq!(store.stats().total_edges, 1);
+    store.close().await?;
+
+    // Delete the entire derived FTS directory without touching KV.
+    std::fs::remove_dir_all(dir.path().join("fts"))?;
+
+    // Reopening must auto-rebuild FTS immediately without requiring a manual rebuild_fts() call.
+    let reopened = MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?;
+    assert_eq!(reopened.stats().total_memories, 2);
+    assert_eq!(reopened.stats().total_edges, 1);
+    let hits = reopened.search_lexical(
+        "unique_auto_fts_recovery_token",
+        None,
+        true,
+        None,
+        None,
+        None,
+        None,
+        10,
+    )?;
+    assert_eq!(hits.len(), 2);
+    reopened.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fts_micro_batch_flushes_on_fixed_deadline_under_trickle_writes()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let store = MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?;
+
+    // Drip 8 writes spaced 20ms apart (~160ms total > 50ms fixed deadline).
+    // Without a fixed deadline, each 20ms write would reset the 50ms timer and pending_fts_docs
+    // would stay at 8 until flush().
+    for i in 0..8 {
+        store
+            .remember(MemoryDraft {
+                summary: Some(format!("Trickle write item #{i}")),
+                body: Some(format!("fixed_deadline_probe_{i}")),
+                namespace: "perf/trickle".to_owned(),
+                kind: MemoryKind::Observation,
+                tags: vec![],
+                references: vec![],
+                source: CaptureSource {
+                    agent: None,
+                    session_id: None,
+                    mode: CaptureMode::Explicit,
+                },
+                relations: vec![],
+            })
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        store.stats().pending_fts_docs < 8,
+        "expected fixed-deadline micro-batcher to commit earlier trickle writes before all 8 accumulated (pending={})",
+        store.stats().pending_fts_docs
+    );
+    store.close().await?;
+    Ok(())
+}

@@ -10,10 +10,10 @@ use crate::keys::{
     ns_date_bounds, ns_key, prefix_upper_bound, ref_key, tag_key, tag_prefix,
 };
 use mindex_core::{
-    CaptureMode, CompactEdge, EdgeAssertion, EdgeKind, EffectiveState, MemoryCard, MemoryDraft,
-    MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget, build_edge_assertion, hamming_distance,
-    scrub_edge, scrub_item, validate_and_build, validate_edge_record, validate_item_record,
-    validate_item_structure,
+    CaptureMode, CompactEdge, CoreError, EdgeAssertion, EdgeKind, EffectiveState, MemoryCard,
+    MemoryDraft, MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget, build_edge_assertion,
+    hamming_distance, scrub_edge, scrub_item, validate_and_build, validate_edge_record,
+    validate_edge_structure, validate_item_record, validate_item_structure,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -74,6 +74,7 @@ pub struct RememberOutcome {
 pub struct StoreStats {
     pub data_dir: String,
     pub total_memories: usize,
+    pub total_edges: usize,
     pub pending_fts_docs: usize,
     pub namespaces: usize,
 }
@@ -232,7 +233,7 @@ impl<B: KvBackend> MemoryStore<B> {
         })
         .await??;
 
-        if force_full_rebuild {
+        if force_full_rebuild || (self.hot_graph.node_count() > 0 && self.fts.num_docs() == 0) {
             let _ = self.rebuild_fts().await?;
         } else if !replay_items.is_empty() {
             for item in replay_items {
@@ -702,7 +703,7 @@ impl<B: KvBackend> MemoryStore<B> {
         }
 
         if !truncated_keys.is_empty() {
-            truncated_keys.sort_by(|a, b| b.2.cmp(&a.2));
+            truncated_keys.sort_by_key(|a| std::cmp::Reverse(a.2));
             let tx = self.backend.begin_read()?;
             for (kind, canon, _) in truncated_keys {
                 let mut prefix = Vec::with_capacity(2 + canon.len() + 1);
@@ -966,6 +967,7 @@ impl<B: KvBackend> MemoryStore<B> {
         StoreStats {
             data_dir: self.config.data_dir.display().to_string(),
             total_memories: self.hot_graph.node_count(),
+            total_edges: self.hot_graph.edge_count(),
             pending_fts_docs: self.hot_delta.pending_len(),
             namespaces: self.hot_graph.namespace_stats(None).len(),
         }
@@ -1012,6 +1014,11 @@ impl<B: KvBackend> MemoryStore<B> {
                     scrub_edge(&edge).into_iter().map(str::to_owned).collect();
                 if edge.from == edge.to {
                     rules.push("self_relation".to_owned());
+                }
+                if let Err(err) = validate_edge_structure(&edge)
+                    && !matches!(err, CoreError::SelfRelation(_))
+                {
+                    rules.push(format!("invalid_payload:{err}"));
                 }
                 if !seen_items.contains(&edge.from) {
                     rules.push("dangling_from".to_owned());

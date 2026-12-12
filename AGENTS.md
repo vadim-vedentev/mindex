@@ -21,7 +21,7 @@ Local engineering rules and navigation guide for AI coding agents working in `/h
 
 ## 2. Toolchain & Workspace Conventions
 
-- **Rust Toolchain:** Use the locally installed Rust toolchain (`rustc 1.94.0` / `cargo 1.94.0`, Rust Edition `2024`).
+- **Rust Toolchain:** Use the locally installed Rust toolchain (`rustc 1.100.1` / `cargo 1.100.1`, MSRV `1.100`, Rust Edition `2024`).
 - **Workspace Layout:** Multi-crate Cargo workspace (`mindex-core`, `mindex-store`, `mindex-query`, `mindex-mcp`).
 - **MCP Target:** Official `rmcp` crate (`3.10+`) implementing MCP `2026-07-28` (v2.x generation, backward compatible with `2025-11-25`).
 - **Workspace Discipline:**

@@ -10,7 +10,7 @@
 
 | Dimension | Baseline |
 | :--- | :--- |
-| **Rust Toolchain** | `rustc 1.94.0` (`2026-03-02`), `cargo 1.94.0` (`2026-01-15`), `x86_64-unknown-linux-gnu`, Rust Edition `2024` |
+| **Rust Toolchain** | `rustc 1.100.1` (`2026-11-25`), `cargo 1.100.1` (`2026-11-05`), `x86_64-unknown-linux-gnu`, Rust Edition `2024`, MSRV `1.100` |
 | **MCP Specification** | **MCP `2026-07-28` ("v2.x")** — stateless core, `server/discover`, `Mcp-Method`/`Mcp-Name` routing headers, JSON Schema `2020-12`, `_meta` cache hints, MRTR/Elicitation, Tasks (`sep-2663`), backward compatible with `2025-11-25` |
 | **Rust MCP SDK** | **`rmcp` `3.10+`** (`modelcontextprotocol/rust-sdk`, Apache-2.0) |
 | **Storage Stack** | **`SurrealKV 1.4.0`** (`surrealkv ^1.0`, Apache-2.0) + **`Tantivy 0.27.0`** (`0.27`, MIT) + Lock-Free Hot RAM Index |

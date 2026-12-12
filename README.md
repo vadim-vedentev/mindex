@@ -1,6 +1,6 @@
 # `mindex` — Local Associative Memory Index MCP Server
 
-`mindex` is a local, zero-external-service associative memory engine written in Rust (Edition `2024`, toolchain `rustc 1.94.0`) exposing an **MCP v2.x (`2026-07-28`)** interface over both `stdio` (with automatic multi-process Unix Domain Socket brokering) and stateless Streamable HTTP (`/mcp`).
+`mindex` is a local, zero-external-service associative memory engine written in Rust (Edition `2024`, MSRV `1.100`) exposing an **MCP v2.x (`2026-07-28`)** interface over both `stdio` (with automatic multi-process Unix Domain Socket brokering) and stateless Streamable HTTP (`/mcp`).
 
 For full architecture specifications, data layout, epistemic systematic, query planner math, and MCP protocol mappings, see [`implementation_map/index.md`](implementation_map/index.md).
 
@@ -74,7 +74,8 @@ http://127.0.0.1:8742/mcp
 ## MCP v2.x API Surface
 
 - **Tools (7):** `memory_remember`, `memory_get`, `memory_query`, `memory_link`, `memory_context`, `memory_namespaces`, `memory_maintain`
-- **Resource Templates (5):**
+- **Resources & Templates (1 static + 5 templates):**
+  - `mindex://stats`
   - `mindex://memory/{id}`
   - `mindex://memory/{id}/graph`
   - `mindex://namespace/{domain}/recent`
