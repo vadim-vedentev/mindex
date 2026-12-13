@@ -882,6 +882,7 @@ async fn context_bundle_exact_ref_isolation_and_chunked_full_detail_fetch()
         active_files: vec!["src/lib.rs".to_owned()],
         task_hint: None,
         max_tokens: 1800,
+        ..ContextRequest::default()
     })?;
     let ctx_ids: Vec<_> = ctx.hits.iter().map(|h| h.card.id).collect();
     assert_eq!(ctx_ids, vec![exact_hit.item.id]);
@@ -928,6 +929,369 @@ async fn context_bundle_exact_ref_isolation_and_chunked_full_detail_fetch()
     assert!(budgeted_full.truncated);
     assert!(budgeted_full.hits.len() < 8);
     assert!(budgeted_full.hits.iter().all(|h| h.card.body.is_some()));
+
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layered_scopes_ancestors_persisted_rules_scoped_activation_and_qualifiers()
+-> Result<(), Box<dyn Error>> {
+    use mindex_core::ScopeRuleAction;
+
+    let dir = TempDir::new()?;
+    let store = Arc::new(MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?);
+    let engine = QueryEngine::new(Arc::clone(&store));
+    let explicit = CaptureSource {
+        agent: None,
+        session_id: None,
+        mode: CaptureMode::Explicit,
+    };
+
+    // Persist global rule: all `repo` namespaces inherit `user/preferences`.
+    store
+        .set_scope_rule(
+            Namespace::parse("repo")?,
+            Namespace::parse("user/preferences")?,
+            ScopeRuleAction::Inherit,
+            None,
+            Some("Repos inherit user preferences".to_owned()),
+        )
+        .await?;
+
+    let user_pref = store
+        .remember(MemoryDraft {
+            summary: Some("Use deterministic retry backoff discipline".to_owned()),
+            body: Some("Global user engineering preference for retry backoff".to_owned()),
+            namespace: "user/preferences".to_owned(),
+            kind: MemoryKind::Decision,
+            tags: vec!["backoff".to_owned()],
+            references: vec![],
+            source: explicit.clone(),
+            relations: vec![],
+        })
+        .await?;
+
+    let repo_root = store
+        .remember(MemoryDraft {
+            summary: Some("Mindex invariant: retry backoff never stalls readers".to_owned()),
+            body: Some("Repo-wide invariant for retry backoff".to_owned()),
+            namespace: "repo/mindex".to_owned(),
+            kind: MemoryKind::Decision,
+            tags: vec!["backoff".to_owned()],
+            references: vec![],
+            source: explicit.clone(),
+            relations: vec![],
+        })
+        .await?;
+
+    let storage_item = store
+        .remember(MemoryDraft {
+            summary: Some("Storage FTS retry backoff uses capped exponential delay".to_owned()),
+            body: Some("FTS batcher retry backoff implementation".to_owned()),
+            namespace: "repo/mindex/storage".to_owned(),
+            kind: MemoryKind::Fact,
+            tags: vec!["backoff".to_owned()],
+            references: vec![
+                RefTarget::FileSpan {
+                    path: "Cargo.toml".to_owned(),
+                    line_start: None,
+                    line_end: None,
+                },
+                RefTarget::GitObject {
+                    repo: Some("mindex".to_owned()),
+                    kind: GitObjKind::Branch,
+                    oid: "main".to_owned(),
+                    path: None,
+                },
+            ],
+            source: explicit.clone(),
+            relations: vec![],
+        })
+        .await?;
+
+    let storage_hop2 = store
+        .remember(MemoryDraft {
+            summary: Some(
+                "Secondary storage note disconnected except via foreign bridge".to_owned(),
+            ),
+            body: Some("Unrelated lexical tokens xyzzy".to_owned()),
+            namespace: "repo/mindex/storage".to_owned(),
+            kind: MemoryKind::Fact,
+            tags: vec![],
+            references: vec![],
+            source: explicit.clone(),
+            relations: vec![],
+        })
+        .await?;
+
+    let foreign_bridge = store
+        .remember(MemoryDraft {
+            summary: Some("Foreign repo bridge about retry backoff".to_owned()),
+            body: Some("Belongs to repo/other".to_owned()),
+            namespace: "repo/other".to_owned(),
+            kind: MemoryKind::Fact,
+            tags: vec!["backoff".to_owned()],
+            references: vec![],
+            source: explicit.clone(),
+            relations: vec![
+                RelationDraft {
+                    target_id: storage_item.item.id,
+                    kind: EdgeKind::RelatesTo,
+                    rationale: None,
+                },
+                RelationDraft {
+                    target_id: storage_hop2.item.id,
+                    kind: EdgeKind::RelatesTo,
+                    rationale: None,
+                },
+            ],
+        })
+        .await?;
+
+    // Add live and retracted `EdgeKind::Scopes` qualifiers targeting `storage_item`.
+    let live_scope_src = store
+        .remember(MemoryDraft {
+            summary: Some("Applies only on Linux x86_64".to_owned()),
+            body: None,
+            namespace: "repo/mindex/storage".to_owned(),
+            kind: MemoryKind::Observation,
+            tags: vec![],
+            references: vec![],
+            source: explicit.clone(),
+            relations: vec![RelationDraft {
+                target_id: storage_item.item.id,
+                kind: EdgeKind::Scopes,
+                rationale: Some("Only when FTS batcher is active".to_owned()),
+            }],
+        })
+        .await?;
+    let retracted_scope_src = store
+        .remember(MemoryDraft {
+            summary: Some("Obsolete scope qualifier".to_owned()),
+            body: None,
+            namespace: "repo/mindex/storage".to_owned(),
+            kind: MemoryKind::Observation,
+            tags: vec![],
+            references: vec![],
+            source: explicit.clone(),
+            relations: vec![RelationDraft {
+                target_id: storage_item.item.id,
+                kind: EdgeKind::Scopes,
+                rationale: Some("Obsolete qualifier must not appear".to_owned()),
+            }],
+        })
+        .await?;
+    let _retract_anchor = store
+        .remember(MemoryDraft {
+            summary: Some("Retract obsolete qualifier".to_owned()),
+            body: None,
+            namespace: "repo/mindex/storage".to_owned(),
+            kind: MemoryKind::Observation,
+            tags: vec![],
+            references: vec![],
+            source: explicit.clone(),
+            relations: vec![RelationDraft {
+                target_id: retracted_scope_src.item.id,
+                kind: EdgeKind::Retracts,
+                rationale: None,
+            }],
+        })
+        .await?;
+
+    // Flood 15 foreign items on `Cargo.toml` and `branch:main` to verify zero context starvation.
+    for i in 0..15 {
+        store
+            .remember(MemoryDraft {
+                summary: Some(format!("Foreign Cargo.toml and main note #{i}")),
+                body: None,
+                namespace: "repo/other".to_owned(),
+                kind: MemoryKind::Decision,
+                tags: vec![],
+                references: vec![
+                    RefTarget::FileSpan {
+                        path: "Cargo.toml".to_owned(),
+                        line_start: None,
+                        line_end: None,
+                    },
+                    RefTarget::GitObject {
+                        repo: Some("other".to_owned()),
+                        kind: GitObjKind::Branch,
+                        oid: "main".to_owned(),
+                        path: None,
+                    },
+                ],
+                source: explicit.clone(),
+                relations: vec![],
+            })
+            .await?;
+    }
+    store.flush().await?;
+
+    // 1. Layered query with include_ancestors + persisted scope rules ranks primary > ancestor/inherited,
+    // excludes repo/other, and surfaces live `scope_qualifiers`.
+    let layered = engine.query(MemoryQuery {
+        query: Some("retry backoff".to_owned()),
+        namespace: Some(Namespace::parse("repo/mindex/storage")?),
+        include_ancestors: true,
+        use_scope_rules: true,
+        associate_depth: 0,
+        ..MemoryQuery::default()
+    })?;
+    let layered_ids: Vec<_> = layered.hits.iter().map(|h| h.card.id).collect();
+    assert!(layered_ids.contains(&storage_item.item.id));
+    assert!(layered_ids.contains(&repo_root.item.id));
+    assert!(layered_ids.contains(&user_pref.item.id));
+    assert!(!layered_ids.contains(&foreign_bridge.item.id));
+    assert_eq!(
+        layered.hits[0].card.id, storage_item.item.id,
+        "primary scope item should outrank ancestor/inherited scopes via specificity_weight"
+    );
+    assert_eq!(
+        layered.hits[0].card.scope_qualifiers,
+        vec!["Only when FTS batcher is active".to_owned()]
+    );
+
+    // 2. Disabling scope rules and ancestors restricts strictly to `repo/mindex/storage`;
+    // explicit `fallback_namespaces` selectively re-includes `user/preferences`.
+    let strict_only = engine.query(MemoryQuery {
+        query: Some("retry backoff".to_owned()),
+        namespace: Some(Namespace::parse("repo/mindex/storage")?),
+        include_ancestors: false,
+        use_scope_rules: false,
+        associate_depth: 0,
+        ..MemoryQuery::default()
+    })?;
+    let strict_ids: Vec<_> = strict_only.hits.iter().map(|h| h.card.id).collect();
+    assert_eq!(strict_ids, vec![storage_item.item.id]);
+
+    let explicit_fb = engine.query(MemoryQuery {
+        query: Some("retry backoff".to_owned()),
+        namespace: Some(Namespace::parse("repo/mindex/storage")?),
+        include_ancestors: false,
+        use_scope_rules: false,
+        fallback_namespaces: vec![Namespace::parse("user/preferences")?],
+        associate_depth: 0,
+        ..MemoryQuery::default()
+    })?;
+    let fb_ids: Vec<_> = explicit_fb.hits.iter().map(|h| h.card.id).collect();
+    assert!(fb_ids.contains(&storage_item.item.id));
+    assert!(fb_ids.contains(&user_pref.item.id));
+    assert!(!fb_ids.contains(&repo_root.item.id));
+
+    // 3. Stage 2 scoped spreading activation blocks hop-2 bounce-back and foreign ID leakage
+    // unless `allow_cross_scope_activation = true`.
+    let scoped_act = engine.query(MemoryQuery {
+        seed_id: Some(storage_item.item.id),
+        namespace: Some(Namespace::parse("repo/mindex/storage")?),
+        include_ancestors: false,
+        use_scope_rules: false,
+        allow_cross_scope_activation: false,
+        associate_depth: 2,
+        ..MemoryQuery::default()
+    })?;
+    let scoped_act_ids: Vec<_> = scoped_act.hits.iter().map(|h| h.card.id).collect();
+    assert!(!scoped_act_ids.contains(&storage_hop2.item.id));
+    assert!(
+        scoped_act.hits.iter().all(|h| {
+            h.association_reasons
+                .iter()
+                .all(|r| !r.contains(&foreign_bridge.item.id.to_string()))
+        }),
+        "foreign MemoryId must not leak into association_reasons"
+    );
+
+    let cross_act = engine.query(MemoryQuery {
+        seed_id: Some(storage_item.item.id),
+        namespace: Some(Namespace::parse("repo/mindex/storage")?),
+        include_ancestors: false,
+        use_scope_rules: false,
+        allow_cross_scope_activation: true,
+        associate_depth: 2,
+        ..MemoryQuery::default()
+    })?;
+    assert!(
+        cross_act
+            .hits
+            .iter()
+            .any(|h| h.card.id == storage_hop2.item.id),
+        "opt-in cross-scope activation should traverse hop-2 bridge"
+    );
+
+    // 4. `context_bundle` inherits ancestor `repo/mindex` + persisted `user/preferences`,
+    // and is NOT starved on `Cargo.toml` / `branch:main` by 15 foreign items.
+    let ctx = engine.context_bundle(ContextRequest {
+        namespace: Some(Namespace::parse("repo/mindex/storage")?),
+        active_files: vec!["Cargo.toml".to_owned()],
+        git_branch: Some("main".to_owned()),
+        task_hint: Some("retry backoff".to_owned()),
+        max_tokens: 2400,
+        ..ContextRequest::default()
+    })?;
+    let ctx_ids: Vec<_> = ctx.hits.iter().map(|h| h.card.id).collect();
+    assert!(ctx_ids.contains(&storage_item.item.id));
+    assert!(ctx_ids.contains(&repo_root.item.id));
+    assert!(ctx_ids.contains(&user_pref.item.id));
+    assert!(
+        ctx.hits
+            .iter()
+            .all(|h| h.card.namespace.as_str() != "repo/other")
+    );
+    let storage_ctx_hit = ctx
+        .hits
+        .iter()
+        .find(|h| h.card.id == storage_item.item.id)
+        .ok_or("storage_item missing from context bundle")?;
+    assert!(
+        storage_ctx_hit
+            .association_reasons
+            .iter()
+            .any(|r| r == "active_file:Cargo.toml")
+    );
+    assert!(
+        storage_ctx_hit
+            .association_reasons
+            .iter()
+            .any(|r| r == "branch:main")
+    );
+
+    // 5. `get_memories` surfaces `scope_qualifiers` and isolates neighbors by default.
+    let details_scoped =
+        engine.get_memories(&[storage_item.item.id], true, false, false, None, 1)?;
+    assert_eq!(details_scoped.len(), 1);
+    assert_eq!(
+        details_scoped[0].scope_qualifiers,
+        vec!["Only when FTS batcher is active".to_owned()]
+    );
+    assert!(
+        details_scoped[0]
+            .neighbors
+            .iter()
+            .any(|n| n.card.id == live_scope_src.item.id)
+    );
+    assert!(
+        !details_scoped[0]
+            .neighbors
+            .iter()
+            .any(|n| n.card.id == foreign_bridge.item.id),
+        "default get_memories neighbors must not leak foreign repo"
+    );
+
+    let details_cross = engine.get_memories_with_options(
+        &[storage_item.item.id],
+        true,
+        false,
+        false,
+        None,
+        1,
+        true,
+    )?;
+    assert!(
+        details_cross[0]
+            .neighbors
+            .iter()
+            .any(|n| n.card.id == foreign_bridge.item.id)
+    );
 
     store.close().await?;
     Ok(())

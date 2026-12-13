@@ -42,10 +42,11 @@ All keys use big-endian/ASCII prefix separation inside `KvBackend`:
 | `0x08` (`tag:`) | `0x08 \| tag_utf8 \| 0x00 \| mem_ulid(16)` | `empty` | Exact tag filtering without full scan |
 | `0x09` *(retired)* | *(unused on disk)* | — | Formerly planned `dedup:`; exact dedup lives in-RAM (`HotGraphCache::dedup_exact`) |
 | `0x0A` (`meta:`) | `0x0A \| meta_key` | `u64` / schema version | KV schema version (`META_SCHEMA_VERSION`); legacy `tantivy_watermark` (read-only migration fallback, not updated during steady-state drain) |
+| `0x0B` (`scope:`) | `0x0B \| rule_ulid(16)` | Postcard `ScopeRule` | Append-only immutable scope-inheritance assertions (`Inherit` / `Uninherit`), folded deterministically into `HotGraphCache` |
 | `0x0C` (`ftspend:`) | `0x0C \| mem_ulid(16)` | `empty` | Transactional FTS outbox ensuring out-of-order concurrent writers never miss indexing |
 
 ### Atomic Multi-Key & Batch Write Transaction
-`remember` and `remember_batch` write all primary items, edges, secondary indexes (`0x01..0x08`), and `0x0Cftspend:` outbox markers in a **single atomic `KvBackend` write transaction**. Hierarchical namespace scans (`scan_by_namespace`) use starvation-free k-way merge across discovered matching child namespaces (falling back cleanly to `0x07date:` post-filter when >64 sub-namespaces match).
+`remember` and `remember_batch` write all primary items, edges, secondary indexes (`0x01..0x08`), and `0x0Cftspend:` outbox markers in a **single atomic `KvBackend` write transaction**. Hierarchical and layered scope scans (`scan_by_scope` / `scan_by_namespace`) use starvation-free k-way merge across discovered matching namespaces (falling back cleanly to `0x07date:` post-filter when >64 namespaces match). Reference scans (`scan_by_reference_scoped`) apply optional `ScopeFilter` predicates before truncation (including legacy unqualified `GitObject` fallback during disk overflow scans) so high-volume refs in one namespace cannot starve another. `HotGraphCache` also tracks `ScopeRule` history, prefix-aware BFS inheritance resolution (capped at depth 4, max 16 resolved scopes, cycle-guarded on write), `Scopes` edge rationales, scope-free exact-content hashes for advisory ancestor/inherited duplicate warnings, and virtual parent namespace tree rollups (`namespace_stats_with_rollups`).
 
 ---
 
@@ -84,7 +85,8 @@ All keys use big-endian/ASCII prefix separation inside `KvBackend`:
   2. Hydrates `HotGraphCache` via streaming scan of `0x01mem:` and `0x02edge:`.
   3. If `needs_rebuild` is set OR `Tantivy` opened empty while persisted items exist (`hot_graph.node_count() > 0 && fts.num_docs() == 0`, e.g., deleted `fts/` directory), `open()` streams a full non-OOM rebuild from `0x01mem:` via `rebuild_fts()` (`META_SCHEMA_VERSION` versions the KV store independently).
   4. Otherwise replays all `0x0Cftspend:` items (plus items above legacy `0x0Ameta:tantivy_watermark` if present) before serving queries.
-- **Single-Pass `import_jsonl` & `scrub()`:**
-  - `import_jsonl` parses and validates every line in a single file pass (via `validate_item_record` / `validate_edge_record`), deduplicates intra-file duplicate IDs upfront before committing chunked transactions, and logs any skipped dangling edges.
-  - `scrub()` streams persisted `0x01mem:` and `0x02edge:` records, returning a `ScrubReport` (`scanned_items`, `scanned_edges`, `findings` for secret leaks via `scrub_item`/`scrub_edge`, structural payload violations via `validate_item_structure`, self-relations, and dangling `from`/`to` edge endpoints).
+- **Single-Pass `import_jsonl`, Scoped `export_jsonl` & Scoped `scrub()`:**
+  - `export_jsonl_scoped(path, namespace)` exports `memory`, `edge`, and `scope_rule` JSONL records; when `namespace` is supplied, exports only memories matching `namespace`, edges whose endpoints both belong to the exported set, and scope rules whose `child` matches `namespace`.
+  - `import_jsonl` parses and validates `memory`, `edge`, and `scope_rule` lines in a single file pass (via `validate_item_record`, `validate_edge_record`, and `validate_scope_rule_record`), deduplicates intra-file duplicate IDs upfront before committing chunked transactions, and logs any skipped dangling edges.
+  - `scrub_scoped(namespace)` streams persisted `0x01mem:`, `0x02edge:`, and `0x0Bscope:` records, returning a `ScrubReport` (`scanned_items`, `scanned_edges`, `scanned_scope_rules`, and `findings` for secret leaks via `scrub_item`/`scrub_edge`/`scrub_scope_rule`, structural payload violations, self-relations, and dangling `from`/`to` edge endpoints; when scoped, builds the full `seen_items` set before filtering audited records so valid cross-namespace edges are not misreported as dangling).
   - Clean `close()` flushes Tantivy, calls `flush_wal(true)` on `SurrealKV`, and awaits storage close.

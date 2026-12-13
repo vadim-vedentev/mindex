@@ -6,8 +6,8 @@ use crate::types::{
 use chrono::Utc;
 use mindex_core::{
     BOOST_BODY, BOOST_REFS, BOOST_SUMMARY, BOOST_TAGS, EdgeAssertion, EdgeKind, EffectiveState,
-    MemoryCard, MemoryId, MemoryItem, MemoryKind, RefTarget, estimate_tokens, normalize_posix_path,
-    tokenize_code_ident,
+    MemoryCard, MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget, ScopeFilter, ScopeLayer,
+    estimate_tokens, normalize_posix_path, tokenize_code_ident,
 };
 use mindex_store::{CompactNodeMeta, KvBackend, MemoryStore, RefMatchMode, SurrealKvBackend};
 use std::cmp::Ordering;
@@ -47,7 +47,59 @@ impl<B: KvBackend> QueryEngine<B> {
         &self.store
     }
 
-    /// Executes keyword, ID-seeded, reference, date, and namespace associative recall.
+    fn build_scope_filter(
+        &self,
+        primary: Option<&Namespace>,
+        include_children: bool,
+        include_ancestors: bool,
+        fallback_namespaces: &[Namespace],
+        use_scope_rules: bool,
+        as_of_ms: Option<u64>,
+    ) -> ScopeFilter {
+        if primary.is_none() && fallback_namespaces.is_empty() {
+            return ScopeFilter::unscoped();
+        }
+        let mut layers: Vec<ScopeLayer> = Vec::new();
+        let mut push_layer = |ns: Namespace, inc_ch: bool, inc_anc: bool, weight: f32| {
+            if let Some(existing) = layers.iter_mut().find(|l| {
+                l.namespace == ns && l.include_children == inc_ch && l.include_ancestors == inc_anc
+            }) {
+                existing.weight = existing.weight.max(weight);
+            } else {
+                layers.push(ScopeLayer {
+                    namespace: ns,
+                    include_children: inc_ch,
+                    include_ancestors: inc_anc,
+                    weight,
+                });
+            }
+        };
+
+        if let Some(ns) = primary {
+            push_layer(ns.clone(), include_children, include_ancestors, 1.0);
+            if use_scope_rules {
+                for (parent_ns, hop) in self.store.resolve_inherited_scopes(ns, as_of_ms) {
+                    let w = (0.85_f32.powi(i32::from(hop.min(4)))).max(0.55);
+                    push_layer(parent_ns, true, false, w);
+                }
+            }
+        }
+
+        for (idx, fb) in fallback_namespaces.iter().enumerate() {
+            let base_w = (0.85_f32.powi(((idx + 1).min(3)) as i32)).max(0.55);
+            push_layer(fb.clone(), true, false, base_w);
+            if use_scope_rules {
+                for (parent_ns, hop) in self.store.resolve_inherited_scopes(fb, as_of_ms) {
+                    let w = (base_w * 0.85_f32.powi(i32::from(hop.min(3)))).max(0.55);
+                    push_layer(parent_ns, true, false, w);
+                }
+            }
+        }
+
+        ScopeFilter { layers }
+    }
+
+    /// Executes keyword, ID-seeded, reference, date, and layered-namespace associative recall.
     pub fn query(&self, q: MemoryQuery) -> Result<QueryResult, QueryError> {
         let cursor_bound = q.cursor.as_deref().map(decode_cursor).transpose()?;
 
@@ -63,6 +115,16 @@ impl<B: KvBackend> QueryEngine<B> {
             .or(q.as_of_ms)
             .unwrap_or_else(|| Utc::now().timestamp_millis().max(0) as u64);
 
+        let scope = self.build_scope_filter(
+            q.namespace.as_ref(),
+            q.include_sub_namespaces,
+            q.include_ancestors,
+            &q.fallback_namespaces,
+            q.use_scope_rules,
+            q.as_of_ms,
+        );
+        let active_scope = (!scope.is_unscoped()).then_some(&scope);
+
         let mut signals: HashMap<MemoryId, CandidateSignal> = HashMap::new();
         let mut precomputed_ref_set: Option<HashSet<MemoryId>> = None;
         let has_lexical = q.query.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -77,10 +139,9 @@ impl<B: KvBackend> QueryEngine<B> {
             } else {
                 seed_cap
             };
-            let lex_hits = self.store.search_lexical(
+            let lex_hits = self.store.search_lexical_scoped(
                 query_text,
-                q.namespace.as_ref(),
-                q.include_sub_namespaces,
+                &scope,
                 q.kinds.as_deref(),
                 tag_filter,
                 q.date_from_ms,
@@ -107,7 +168,8 @@ impl<B: KvBackend> QueryEngine<B> {
 
         // Pure filtered seeds when no lexical query is given, or filter lexical seeds by reference.
         if !has_lexical && q.seed_id.is_none() {
-            let filter_ids = self.collect_filtered_seeds(&q, effective_date_to, seed_cap)?;
+            let filter_ids =
+                self.collect_filtered_seeds(&q, &scope, effective_date_to, seed_cap)?;
             for (idx, id) in filter_ids.into_iter().enumerate() {
                 let base = 1.0 - (idx as f32 / (seed_cap as f32 + 1.0)) * 0.4;
                 let entry = signals.entry(id).or_default();
@@ -115,11 +177,12 @@ impl<B: KvBackend> QueryEngine<B> {
             }
         } else if has_lexical && let Some(ref ref_q) = q.reference {
             let ref_val = normalize_ref_query_value(ref_q);
-            let ref_ids = self.store.scan_by_reference_with_mode(
+            let ref_ids = self.store.scan_by_reference_scoped(
                 ref_q.kind,
                 &ref_val,
                 ref_q.match_mode,
                 (seed_cap * 16).max(1000),
+                active_scope,
             )?;
             let ref_set: HashSet<MemoryId> = ref_ids.iter().copied().collect();
             signals.retain(|id, _| q.seed_id == Some(*id) || ref_set.contains(id));
@@ -138,7 +201,7 @@ impl<B: KvBackend> QueryEngine<B> {
                             !signals.contains_key(id)
                                 && self.store.node_meta(*id).is_some_and(|m| {
                                     q.as_of_ms.is_none_or(|c| m.created_at_ms <= c)
-                                        && self.matches_non_ref_filters(&m, &q, false)
+                                        && self.matches_non_ref_filters(&m, &q, &scope, false)
                                 })
                         })
                         .take(500)
@@ -176,17 +239,20 @@ impl<B: KvBackend> QueryEngine<B> {
             precomputed_ref_set = Some(ref_set);
         }
 
-        // Stage 2: Associative Spreading Activation
+        // Stage 2: Scope-Bounded Associative Spreading Activation
         let depth = q.associate_depth.min(3);
         if depth > 0 && !signals.is_empty() {
-            self.spread_activation(&mut signals, depth, q.as_of_ms);
+            let traversal_scope = (!q.allow_cross_scope_activation)
+                .then_some(&scope)
+                .filter(|s| !s.is_unscoped());
+            self.spread_activation(&mut signals, depth, q.as_of_ms, traversal_scope);
         }
 
         // Stage 3: Supersession Resolution & Filtering
-        let resolved = self.resolve_and_filter(signals, &q, precomputed_ref_set)?;
+        let resolved = self.resolve_and_filter(signals, &q, &scope, precomputed_ref_set)?;
         let total_candidates = resolved.len();
 
-        // Stage 4: Hybrid Ranking
+        // Stage 4: Specificity-Weighted Hybrid Ranking
         let mut ranked: Vec<(MemoryId, f32, CandidateSignal)> = resolved
             .into_iter()
             .filter_map(|(id, sig)| {
@@ -195,12 +261,17 @@ impl<B: KvBackend> QueryEngine<B> {
                 let recency = compute_recency_decay(now_ms, meta.created_at_ms, meta.kind);
                 let trust = state.trust_score(meta.user_demanded);
 
-                let score = if has_lexical {
+                let base_score = if has_lexical {
                     0.45 * sig.bm25_norm + 0.30 * sig.activation + 0.15 * recency + 0.10 * trust
                 } else {
                     0.50 * sig.activation + 0.30 * recency + 0.20 * trust
                 };
-                Some((id, score, sig))
+                let scope_weight = if q.seed_id == Some(id) && !scope.matches(&meta.namespace) {
+                    1.0
+                } else {
+                    scope.specificity_weight(&meta.namespace)
+                };
+                Some((id, base_score * scope_weight, sig))
             })
             .collect();
 
@@ -295,13 +366,15 @@ impl<B: KvBackend> QueryEngine<B> {
                         continue;
                     };
                     let state = self.store.effective_state(id, q.as_of_ms);
-                    build_card(item, state, true, Vec::new())
+                    let qualifiers = self.store.scope_qualifiers(id, q.as_of_ms);
+                    build_card(item, state, qualifiers, true, Vec::new())
                 }
                 DetailLevel::Full => {
                     let Some(item) = item_map.get(&id) else {
                         continue;
                     };
                     let state = self.store.effective_state(id, q.as_of_ms);
+                    let qualifiers = self.store.scope_qualifiers(id, q.as_of_ms);
                     let edges = edge_map
                         .get(&id)
                         .map(|all| {
@@ -311,7 +384,7 @@ impl<B: KvBackend> QueryEngine<B> {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    build_card(item, state, true, edges)
+                    build_card(item, state, qualifiers, true, edges)
                 }
             };
 
@@ -354,7 +427,7 @@ impl<B: KvBackend> QueryEngine<B> {
         })
     }
 
-    /// Direct ID fetch sharing MVCC read snapshots with optional relations, lineage, and neighbors.
+    /// Direct ID fetch sharing MVCC read snapshots with optional relations, lineage, and scoped neighbors.
     pub fn get_memories(
         &self,
         ids: &[MemoryId],
@@ -363,6 +436,29 @@ impl<B: KvBackend> QueryEngine<B> {
         follow_supersedes: bool,
         as_of_ms: Option<u64>,
         neighbor_depth: u8,
+    ) -> Result<Vec<MemoryDetail>, QueryError> {
+        self.get_memories_with_options(
+            ids,
+            include_relations,
+            include_history,
+            follow_supersedes,
+            as_of_ms,
+            neighbor_depth,
+            false,
+        )
+    }
+
+    /// Direct ID fetch sharing MVCC read snapshots with configurable neighbor scope isolation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_memories_with_options(
+        &self,
+        ids: &[MemoryId],
+        include_relations: bool,
+        include_history: bool,
+        follow_supersedes: bool,
+        as_of_ms: Option<u64>,
+        neighbor_depth: u8,
+        cross_scope_neighbors: bool,
     ) -> Result<Vec<MemoryDetail>, QueryError> {
         let mut resolved_ids = Vec::with_capacity(ids.len());
         let mut seen = HashSet::new();
@@ -392,6 +488,7 @@ impl<B: KvBackend> QueryEngine<B> {
                 continue;
             }
             let effective_state = self.store.effective_state(item.id, as_of_ms);
+            let scope_qualifiers = self.store.scope_qualifiers(item.id, as_of_ms);
             let edges = if include_relations {
                 edges_by_id
                     .remove(&item.id)
@@ -412,6 +509,11 @@ impl<B: KvBackend> QueryEngine<B> {
             let neighbors = if neighbor_depth > 0 {
                 let neigh_q = MemoryQuery {
                     seed_id: Some(item.id),
+                    namespace: (!cross_scope_neighbors).then(|| item.namespace.clone()),
+                    include_sub_namespaces: true,
+                    include_ancestors: !cross_scope_neighbors,
+                    use_scope_rules: !cross_scope_neighbors,
+                    allow_cross_scope_activation: cross_scope_neighbors,
                     associate_depth: neighbor_depth.min(2),
                     limit: 8,
                     max_tokens: Some(900),
@@ -432,6 +534,7 @@ impl<B: KvBackend> QueryEngine<B> {
             out.push(MemoryDetail {
                 item,
                 effective_state,
+                scope_qualifiers,
                 edges,
                 history_chain,
                 neighbors,
@@ -440,23 +543,35 @@ impl<B: KvBackend> QueryEngine<B> {
         Ok(out)
     }
 
-    /// Curates a deduplicated, token-budgeted context bundle for session start or turn priming.
+    /// Curates a deduplicated, token-budgeted context bundle across layered scopes for session priming.
     pub fn context_bundle(&self, req: ContextRequest) -> Result<QueryResult, QueryError> {
         let budget = if req.max_tokens == 0 {
             1800
         } else {
             req.max_tokens
         };
-        let req_ns = req.namespace.as_ref();
+        let scope = self.build_scope_filter(
+            req.namespace.as_ref(),
+            true,
+            req.include_ancestors,
+            &req.fallback_namespaces,
+            req.use_scope_rules,
+            None,
+        );
+        let active_scope = (!scope.is_unscoped()).then_some(&scope);
         let mut combined: HashMap<MemoryId, (f32, Vec<String>)> = HashMap::new();
 
-        // 1. Task hint associative query
+        // 1. Task hint associative query (honors primary + ancestors + scope rules + fallbacks)
         if let Some(ref hint) = req.task_hint
             && !hint.trim().is_empty()
         {
             let res = self.query(MemoryQuery {
                 query: Some(hint.clone()),
                 namespace: req.namespace.clone(),
+                include_sub_namespaces: true,
+                include_ancestors: req.include_ancestors,
+                fallback_namespaces: req.fallback_namespaces.clone(),
+                use_scope_rules: req.use_scope_rules,
                 associate_depth: 1,
                 detail: DetailLevel::Cards,
                 limit: 12,
@@ -470,18 +585,19 @@ impl<B: KvBackend> QueryEngine<B> {
             }
         }
 
-        // 2. Active files references (exact normalized path match inside namespace scope)
+        // 2. Active files references (exact normalized path match, scoped before truncation)
         for file_path in &req.active_files {
             let norm = mindex_core::normalize_posix_path(file_path);
-            for id in self.store.scan_by_reference_with_mode(
+            for id in self.store.scan_by_reference_scoped(
                 Some(RefTarget::KIND_FILE_SPAN),
                 &norm,
                 RefMatchMode::Exact,
                 12,
+                active_scope,
             )? {
                 let head = self.walk_supersedes_head(id, None);
-                if self.accept_context_candidate(head, req_ns) {
-                    let bonus = 0.85 + self.verified_bonus(head);
+                if let Some(weight) = self.accept_context_candidate(head, &scope) {
+                    let bonus = (0.85 + self.verified_bonus(head)) * weight;
                     let entry = combined.entry(head).or_insert((0.0, Vec::new()));
                     entry.0 = entry.0.max(bonus);
                     let reason = format!("active_file:{norm}");
@@ -492,20 +608,15 @@ impl<B: KvBackend> QueryEngine<B> {
             }
         }
 
-        // 3. Branch reference (exact match prevents `main` matching `maintenance`)
+        // 3. Branch reference (matches both `branch:{name}` and repo-qualified `branch:{name}@*`,
+        // scoped before truncation to prevent cross-repo starvation)
         if let Some(ref branch) = req.git_branch
             && !branch.trim().is_empty()
         {
-            let key = format!("branch:{}", branch.trim().to_ascii_lowercase());
-            for id in self.store.scan_by_reference_with_mode(
-                Some(RefTarget::KIND_GIT_OBJECT),
-                &key,
-                RefMatchMode::Exact,
-                8,
-            )? {
+            for id in self.store.scan_git_branch_scoped(branch, 8, active_scope)? {
                 let head = self.walk_supersedes_head(id, None);
-                if self.accept_context_candidate(head, req_ns) {
-                    let bonus = 0.75 + self.verified_bonus(head);
+                if let Some(weight) = self.accept_context_candidate(head, &scope) {
+                    let bonus = (0.75 + self.verified_bonus(head)) * weight;
                     let entry = combined.entry(head).or_insert((0.0, Vec::new()));
                     entry.0 = entry.0.max(bonus);
                     let reason = format!("branch:{branch}");
@@ -516,13 +627,13 @@ impl<B: KvBackend> QueryEngine<B> {
             }
         }
 
-        // 4. Namespace recent decisions / pitfalls / open tasks
-        if let Some(ns) = req_ns {
+        // 4. Scoped recent decisions / pitfalls / open tasks across primary + ancestors + fallbacks
+        if !scope.is_unscoped() {
             let mut open_tasks_added = 0_usize;
-            for id in self.store.scan_by_namespace(ns, true, None, None, 50)? {
+            for id in self.store.scan_by_scope(&scope, None, None, 60)? {
                 let head = self.walk_supersedes_head(id, None);
                 if let Some(meta) = self.store.node_meta(head)
-                    && meta.namespace.matches_prefix(ns)
+                    && scope.matches(&meta.namespace)
                     && self.store.effective_state(head, None).is_live()
                 {
                     let is_task = meta.kind == MemoryKind::Task;
@@ -538,13 +649,14 @@ impl<B: KvBackend> QueryEngine<B> {
                     if combined.len() >= 24 && !is_task && kind_bonus < 0.55 {
                         continue;
                     }
-                    let bonus = kind_bonus + self.verified_bonus(head);
+                    let bonus = (kind_bonus + self.verified_bonus(head))
+                        * scope.specificity_weight(&meta.namespace);
                     let entry = combined.entry(head).or_insert((0.0, Vec::new()));
                     entry.0 = entry.0.max(bonus);
                     let reason = if is_task {
-                        format!("open_task:{}", ns.as_str())
+                        format!("open_task:{}", meta.namespace.as_str())
                     } else {
-                        format!("namespace:{}", ns.as_str())
+                        format!("namespace:{}", meta.namespace.as_str())
                     };
                     if !entry.1.contains(&reason) {
                         entry.1.push(reason);
@@ -556,17 +668,18 @@ impl<B: KvBackend> QueryEngine<B> {
             }
         }
 
-        // 5. Recent session memories if session_id supplied (exact match prevents `s1` matching `s10`)
+        // 5. Recent session memories if session_id supplied (exact match, scoped before truncation)
         if let Some(ref sid) = req.session_id {
-            for id in self.store.scan_by_reference_with_mode(
+            for id in self.store.scan_by_reference_scoped(
                 Some(RefTarget::KIND_SESSION),
                 sid,
                 RefMatchMode::Exact,
                 12,
+                active_scope,
             )? {
                 let head = self.walk_supersedes_head(id, None);
-                if self.accept_context_candidate(head, req_ns) {
-                    let bonus = 0.60 + self.verified_bonus(head);
+                if let Some(weight) = self.accept_context_candidate(head, &scope) {
+                    let bonus = (0.60 + self.verified_bonus(head)) * weight;
                     let entry = combined.entry(head).or_insert((0.0, Vec::new()));
                     entry.0 = entry.0.max(bonus);
                     let reason = "current_session".to_owned();
@@ -621,20 +734,15 @@ impl<B: KvBackend> QueryEngine<B> {
         })
     }
 
-    fn accept_context_candidate(
-        &self,
-        id: MemoryId,
-        ns_scope: Option<&mindex_core::Namespace>,
-    ) -> bool {
-        let Some(meta) = self.store.node_meta(id) else {
-            return false;
-        };
-        if let Some(scope) = ns_scope
-            && !meta.namespace.matches_prefix(scope)
-        {
-            return false;
+    fn accept_context_candidate(&self, id: MemoryId, scope: &ScopeFilter) -> Option<f32> {
+        let meta = self.store.node_meta(id)?;
+        if !scope.matches(&meta.namespace) {
+            return None;
         }
-        self.store.effective_state(id, None).is_live()
+        if !self.store.effective_state(id, None).is_live() {
+            return None;
+        }
+        Some(scope.specificity_weight(&meta.namespace))
     }
 
     fn verified_bonus(&self, id: MemoryId) -> f32 {
@@ -649,10 +757,12 @@ impl<B: KvBackend> QueryEngine<B> {
     fn collect_filtered_seeds(
         &self,
         q: &MemoryQuery,
+        scope: &ScopeFilter,
         effective_date_to: Option<u64>,
         seed_cap: usize,
     ) -> Result<Vec<MemoryId>, QueryError> {
         let probe = (seed_cap * 8).max(500);
+        let active_scope = (!scope.is_unscoped()).then_some(scope);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
 
@@ -666,7 +776,7 @@ impl<B: KvBackend> QueryEngine<B> {
                 }
                 if let Some(meta) = self.store.node_meta(id)
                     && q.as_of_ms.is_none_or(|c| meta.created_at_ms <= c)
-                    && self.matches_non_ref_filters(&meta, q, false)
+                    && self.matches_non_ref_filters(&meta, q, scope, false)
                 {
                     seen.insert(id);
                     out.push(id);
@@ -677,11 +787,12 @@ impl<B: KvBackend> QueryEngine<B> {
 
         if let Some(ref ref_q) = q.reference {
             let ref_val = normalize_ref_query_value(ref_q);
-            let ids = self.store.scan_by_reference_with_mode(
+            let ids = self.store.scan_by_reference_scoped(
                 ref_q.kind,
                 &ref_val,
                 ref_q.match_mode,
                 probe,
+                active_scope,
             )?;
             let _ = push_filtered(ids);
             return Ok(out);
@@ -690,27 +801,19 @@ impl<B: KvBackend> QueryEngine<B> {
         if let Some(first_tag) = q.tags.iter().map(|t| t.trim()).find(|t| !t.is_empty()) {
             let ids = self.store.scan_by_tag(first_tag, probe)?;
             let saturated = push_filtered(ids);
-            if !saturated && let Some(ref ns) = q.namespace {
-                let ns_ids = self.store.scan_by_namespace(
-                    ns,
-                    q.include_sub_namespaces,
-                    q.date_from_ms,
-                    effective_date_to,
-                    probe,
-                )?;
+            if !saturated && !scope.is_unscoped() {
+                let ns_ids =
+                    self.store
+                        .scan_by_scope(scope, q.date_from_ms, effective_date_to, probe)?;
                 let _ = push_filtered(ns_ids);
             }
             return Ok(out);
         }
 
-        if let Some(ref ns) = q.namespace {
-            let ids = self.store.scan_by_namespace(
-                ns,
-                q.include_sub_namespaces,
-                q.date_from_ms,
-                effective_date_to,
-                probe,
-            )?;
+        if !scope.is_unscoped() {
+            let ids = self
+                .store
+                .scan_by_scope(scope, q.date_from_ms, effective_date_to, probe)?;
             let _ = push_filtered(ids);
             return Ok(out);
         }
@@ -727,6 +830,7 @@ impl<B: KvBackend> QueryEngine<B> {
         signals: &mut HashMap<MemoryId, CandidateSignal>,
         depth: u8,
         as_of_ms: Option<u64>,
+        traversal_scope: Option<&ScopeFilter>,
     ) {
         let mut frontier: Vec<(MemoryId, f32)> =
             signals.iter().map(|(id, s)| (*id, s.activation)).collect();
@@ -743,11 +847,19 @@ impl<B: KvBackend> QueryEngine<B> {
                     continue;
                 }
 
-                // Typed graph edges (both outbound & inbound) sorted by weight then newest edge.
+                // Typed graph edges (both outbound & inbound), filtered by active scope
+                // BEFORE applying MAX_EDGE_FANOUT so foreign scopes cannot crowd out frontiers.
                 let mut edges = Vec::new();
                 edges.extend_from_slice(&self.store.edges_out(u));
                 edges.extend_from_slice(&self.store.edges_in(u));
-                edges.retain(|e| as_of_ms.is_none_or(|c| e.created_at_ms <= c));
+                edges.retain(|e| {
+                    as_of_ms.is_none_or(|c| e.created_at_ms <= c)
+                        && traversal_scope.is_none_or(|s| {
+                            self.store
+                                .node_meta(e.peer)
+                                .is_some_and(|m| s.matches(&m.namespace))
+                        })
+                });
                 edges.sort_by(|a, b| {
                     b.kind
                         .activation_weight()
@@ -784,10 +896,12 @@ impl<B: KvBackend> QueryEngine<B> {
                     }
                 }
 
-                // Shared external-reference associative bridges
-                for (peer, ref_target) in
-                    self.store.shared_reference_peers(u, MAX_REF_PEERS_PER_REF)
-                {
+                // Shared external-reference associative bridges (scoped before capping per ref)
+                for (peer, ref_target) in self.store.shared_reference_peers_scoped(
+                    u,
+                    MAX_REF_PEERS_PER_REF,
+                    traversal_scope,
+                ) {
                     if let Some(meta) = self.store.node_meta(peer)
                         && as_of_ms.is_some_and(|c| meta.created_at_ms > c)
                     {
@@ -832,16 +946,24 @@ impl<B: KvBackend> QueryEngine<B> {
         &self,
         signals: HashMap<MemoryId, CandidateSignal>,
         q: &MemoryQuery,
+        scope: &ScopeFilter,
         precomputed_ref_set: Option<HashSet<MemoryId>>,
     ) -> Result<HashMap<MemoryId, CandidateSignal>, QueryError> {
         let mut resolved: HashMap<MemoryId, CandidateSignal> = HashMap::new();
+        let active_scope = (!scope.is_unscoped()).then_some(scope);
         let ref_whitelist: Option<HashSet<MemoryId>> = if let Some(set) = precomputed_ref_set {
             Some(set)
         } else if let Some(ref ref_q) = q.reference {
             let ref_val = normalize_ref_query_value(ref_q);
             Some(
                 self.store
-                    .scan_by_reference_with_mode(ref_q.kind, &ref_val, ref_q.match_mode, 1000)?
+                    .scan_by_reference_scoped(
+                        ref_q.kind,
+                        &ref_val,
+                        ref_q.match_mode,
+                        1000,
+                        active_scope,
+                    )?
                     .into_iter()
                     .collect(),
             )
@@ -881,7 +1003,7 @@ impl<B: KvBackend> QueryEngine<B> {
 
             // Direct `seed_id` stays allowed even if its namespace differs; neighbors must obey explicit filters.
             let is_seed = q.seed_id == Some(target_id);
-            if !is_seed && !self.matches_non_ref_filters(&target_meta, q, false) {
+            if !is_seed && !self.matches_non_ref_filters(&target_meta, q, scope, false) {
                 continue;
             }
             if let Some(ref wl) = ref_whitelist
@@ -933,18 +1055,12 @@ impl<B: KvBackend> QueryEngine<B> {
         &self,
         meta: &CompactNodeMeta,
         q: &MemoryQuery,
+        scope: &ScopeFilter,
         skip_ns_kind_date: bool,
     ) -> bool {
         if !skip_ns_kind_date {
-            if let Some(ref ns) = q.namespace {
-                let ns_ok = if q.include_sub_namespaces {
-                    meta.namespace.matches_prefix(ns)
-                } else {
-                    &meta.namespace == ns
-                };
-                if !ns_ok {
-                    return false;
-                }
+            if !scope.matches(&meta.namespace) {
+                return false;
             }
             if let Some(ref ks) = q.kinds
                 && !ks.contains(&meta.kind)
@@ -1078,6 +1194,7 @@ fn decode_cursor(raw: &str) -> Result<(f32, MemoryId, u64), QueryError> {
 fn build_card(
     item: &MemoryItem,
     state: EffectiveState,
+    scope_qualifiers: Vec<String>,
     include_body: bool,
     edges: Vec<EdgeAssertion>,
 ) -> MemoryCard {
@@ -1090,6 +1207,7 @@ fn build_card(
         summary: item.summary.clone(),
         tags: item.tags.clone(),
         ref_count: item.references.len(),
+        scope_qualifiers,
         body: if include_body && !item.body.is_empty() {
             Some(item.body.clone())
         } else {
@@ -1109,6 +1227,7 @@ fn estimate_card_tokens(card: &MemoryCard) -> usize {
     let text_bytes = card.summary.len()
         + card.namespace.as_str().len()
         + card.tags.iter().map(String::len).sum::<usize>()
+        + card.scope_qualifiers.iter().map(String::len).sum::<usize>()
         + card.body.as_ref().map_or(0, String::len)
         + card.references.len() * 24
         + card.edges.len() * 32;

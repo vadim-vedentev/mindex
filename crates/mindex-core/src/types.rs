@@ -135,6 +135,11 @@ pub struct Namespace(String);
 impl Namespace {
     pub const MAX_BYTES: usize = 128;
 
+    /// Canonical top-level root segments recommended across local stores.
+    pub const CANONICAL_ROOTS: &[&str] = &[
+        "repo", "user", "host", "lang", "org", "session", "test", "default",
+    ];
+
     /// Parses and normalizes a namespace string (`"default"` when empty/whitespace).
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
         let trimmed = raw.trim().trim_matches('/');
@@ -166,6 +171,37 @@ impl Namespace {
         &self.0
     }
 
+    /// Returns the leading `/`-delimited root segment (`"repo/mindex/storage"` -> `"repo"`).
+    #[must_use]
+    pub fn root_segment(&self) -> &str {
+        self.0.split('/').next().unwrap_or(self.0.as_str())
+    }
+
+    /// Returns the number of `/`-delimited segments (`"repo/mindex/storage"` -> `3`).
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.0.split('/').count()
+    }
+
+    /// Returns `true` when the root segment belongs to [`Self::CANONICAL_ROOTS`].
+    #[must_use]
+    pub fn is_canonical_root(&self) -> bool {
+        Self::CANONICAL_ROOTS.contains(&self.root_segment())
+    }
+
+    /// Returns strict parent ancestors from nearest parent to root
+    /// (`"repo/mindex/storage"` -> `["repo/mindex", "repo"]`).
+    #[must_use]
+    pub fn ancestors(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        let mut slice = self.0.as_str();
+        while let Some((parent, _)) = slice.rsplit_once('/') {
+            out.push(Self(parent.to_owned()));
+            slice = parent;
+        }
+        out
+    }
+
     /// Returns `true` if `self` equals `prefix` or is a hierarchical child (`"prefix/..."`).
     #[must_use]
     pub fn matches_prefix(&self, prefix: &Self) -> bool {
@@ -173,6 +209,121 @@ impl Namespace {
             || (self.0.starts_with(&prefix.0)
                 && self.0.as_bytes().get(prefix.0.len()) == Some(&b'/'))
     }
+
+    /// Returns `true` if `self` matches `target` under exact, downward-child, and/or upward-ancestor rules.
+    #[must_use]
+    pub fn matches_lineage(
+        &self,
+        target: &Self,
+        include_children: bool,
+        include_ancestors: bool,
+    ) -> bool {
+        if self == target {
+            return true;
+        }
+        if include_children && self.matches_prefix(target) {
+            return true;
+        }
+        include_ancestors && target.matches_prefix(self)
+    }
+}
+
+/// Single scope layer participating in a resolved [`ScopeFilter`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeLayer {
+    pub namespace: Namespace,
+    pub include_children: bool,
+    pub include_ancestors: bool,
+    pub weight: f32,
+}
+
+/// Ordered specificity-weighted scope matcher shared across storage, FTS, and query planning.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScopeFilter {
+    pub layers: Vec<ScopeLayer>,
+}
+
+impl ScopeFilter {
+    /// Creates an unscoped filter matching all namespaces with weight `1.0`.
+    #[must_use]
+    pub const fn unscoped() -> Self {
+        Self { layers: Vec::new() }
+    }
+
+    /// Creates a single-namespace scope filter.
+    #[must_use]
+    pub fn single(namespace: Namespace, include_children: bool, include_ancestors: bool) -> Self {
+        Self {
+            layers: vec![ScopeLayer {
+                namespace,
+                include_children,
+                include_ancestors,
+                weight: 1.0,
+            }],
+        }
+    }
+
+    #[must_use]
+    pub fn is_unscoped(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    /// Returns `true` when `candidate` is permitted by this scope filter.
+    #[must_use]
+    pub fn matches(&self, candidate: &Namespace) -> bool {
+        self.layers.is_empty()
+            || self.layers.iter().any(|layer| {
+                candidate.matches_lineage(
+                    &layer.namespace,
+                    layer.include_children,
+                    layer.include_ancestors,
+                )
+            })
+    }
+
+    /// Computes the ranking specificity multiplier in `[0.55, 1.0]` for `candidate` (`0.0` if out of scope).
+    #[must_use]
+    pub fn specificity_weight(&self, candidate: &Namespace) -> f32 {
+        if self.layers.is_empty() {
+            return 1.0;
+        }
+        let mut best = 0.0_f32;
+        for layer in &self.layers {
+            if candidate == &layer.namespace
+                || (layer.include_children && candidate.matches_prefix(&layer.namespace))
+            {
+                best = best.max(layer.weight);
+            } else if layer.include_ancestors && layer.namespace.matches_prefix(candidate) {
+                let delta = layer.namespace.depth().saturating_sub(candidate.depth());
+                let decayed = (layer.weight * 0.85_f32.powi(delta.min(4) as i32)).max(0.55);
+                best = best.max(decayed);
+            }
+        }
+        best
+    }
+}
+
+/// Action recorded by an immutable append-only [`ScopeRule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeRuleAction {
+    Inherit,
+    Uninherit,
+}
+
+/// Immutable timestamped scope-inheritance rule persisted under `0x0B`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeRule {
+    pub id: MemoryId,
+    pub created_at_ms: u64,
+    pub child: Namespace,
+    pub parent: Namespace,
+    pub action: ScopeRuleAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
 }
 
 impl Default for Namespace {
@@ -411,8 +562,14 @@ impl RefTarget {
     pub fn canonical_index_key(&self) -> (u8, String) {
         match self {
             Self::Memory { id } => (Self::KIND_MEMORY, id.to_string()),
-            Self::GitObject { kind, oid, .. } => {
-                (Self::KIND_GIT_OBJECT, format!("{}:{oid}", kind.as_str()))
+            Self::GitObject {
+                repo, kind, oid, ..
+            } => {
+                let key = match repo {
+                    Some(r) if !r.is_empty() => format!("{}:{oid}@{r}", kind.as_str()),
+                    _ => format!("{}:{oid}", kind.as_str()),
+                };
+                (Self::KIND_GIT_OBJECT, key)
             }
             Self::Session { session_id, .. } => (Self::KIND_SESSION, session_id.clone()),
             Self::FileSpan { path, .. } => (Self::KIND_FILE_SPAN, path.clone()),
@@ -568,6 +725,8 @@ pub struct MemoryCard {
     pub summary: String,
     pub tags: Vec<String>,
     pub ref_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_qualifiers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

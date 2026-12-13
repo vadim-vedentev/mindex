@@ -1,7 +1,8 @@
 use chrono::Utc;
 use mindex_core::{
     CaptureMode, CaptureSource, EdgeKind, MAX_RATIONALE_BYTES, MAX_SESSION_ID_BYTES, MemoryDraft,
-    MemoryId, MemoryKind, Namespace, RefTarget, RelationDraft, SOFT_BODY_BYTES, scan_secrets,
+    MemoryId, MemoryKind, Namespace, RefTarget, RelationDraft, SOFT_BODY_BYTES, ScopeRuleAction,
+    scan_secrets,
 };
 use mindex_query::{
     ContextRequest, DetailLevel, MemoryQuery, QueryEngine, QueryError, RefMatchMode, RefQuery,
@@ -27,6 +28,7 @@ use std::sync::{Arc, LazyLock};
 
 const MAX_GET_IDS: usize = 64;
 const MAX_ACTIVE_FILES: usize = 64;
+const MAX_FALLBACK_NAMESPACES: usize = 8;
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -99,6 +101,8 @@ pub struct GetArgs {
     pub as_of: Option<String>,
     #[serde(default)]
     pub neighbor_depth: Option<u8>,
+    #[serde(default)]
+    pub cross_scope_neighbors: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
@@ -143,6 +147,14 @@ pub struct QueryArgs {
     pub namespace: Option<String>,
     #[serde(default = "default_true")]
     pub include_sub_namespaces: bool,
+    #[serde(default)]
+    pub include_ancestors: bool,
+    #[serde(default)]
+    pub fallback_namespaces: Vec<String>,
+    #[serde(default = "default_true")]
+    pub use_scope_rules: bool,
+    #[serde(default)]
+    pub allow_cross_scope_activation: bool,
     #[serde(default)]
     pub reference: Option<RefFilterInput>,
     #[serde(default)]
@@ -190,11 +202,17 @@ pub struct LinkArgs {
     pub require_confirmation: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct ContextArgs {
     #[serde(default)]
     pub namespace: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_ancestors: bool,
+    #[serde(default)]
+    pub fallback_namespaces: Vec<String>,
+    #[serde(default = "default_true")]
+    pub use_scope_rules: bool,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -212,6 +230,8 @@ pub struct ContextArgs {
 pub struct NamespacesArgs {
     #[serde(default)]
     pub prefix: Option<String>,
+    #[serde(default)]
+    pub include_rollups: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
@@ -223,6 +243,9 @@ pub enum MaintainAction {
     RebuildFts,
     ExportJsonl,
     ImportJsonl,
+    ScopeInherit,
+    ScopeUninherit,
+    ScopeRules,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -231,6 +254,18 @@ pub struct MaintainArgs {
     pub action: MaintainAction,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub child_namespace: Option<String>,
+    #[serde(default)]
+    pub parent_namespace: Option<String>,
+    #[serde(default)]
+    pub rationale: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub include_history: bool,
     #[serde(default)]
     pub async_task: bool,
 }
@@ -351,7 +386,7 @@ fn build_tool_definitions() -> Vec<Tool> {
         make_tool(
             "memory_query",
             "Query Memories",
-            "Hybrid associative search combining Tantivy BM25 keywords, reference/date/namespace filters, multi-hop graph spreading activation, supersession resolution, and max_tokens packing.",
+            "Hybrid associative search combining Tantivy BM25 keywords, layered namespace scopes (ancestors, fallbacks, persisted scope rules), reference/date filters, scope-bounded graph spreading activation, supersession resolution, and max_tokens packing.",
             tool_schema::<QueryArgs>(),
             true,
             true,
@@ -359,7 +394,7 @@ fn build_tool_definitions() -> Vec<Tool> {
         make_tool(
             "memory_link",
             "Link Memories",
-            "Append an immutable epistemic or associative edge assertion (supersedes, retracts, resolves, corroborates, contradicts, depends_on, etc.) between two memories.",
+            "Append an immutable epistemic or associative edge assertion (supersedes, retracts, resolves, corroborates, contradicts, scopes, depends_on, etc.) between two memories.",
             tool_schema::<LinkArgs>(),
             false,
             false,
@@ -367,7 +402,7 @@ fn build_tool_definitions() -> Vec<Tool> {
         make_tool(
             "memory_context",
             "Session Context Bootstrap",
-            "Single-call session priming that packs key decisions, pitfalls, open tasks, active-file memories, and task matches into a strict token budget.",
+            "Single-call session priming across layered scopes (primary namespace, ancestors, persisted scope rules, fallback namespaces) packing key decisions, pitfalls, open tasks, active-file/branch memories, and task matches into a strict token budget.",
             tool_schema::<ContextArgs>(),
             true,
             true,
@@ -375,7 +410,7 @@ fn build_tool_definitions() -> Vec<Tool> {
         make_tool(
             "memory_namespaces",
             "List Memory Namespaces",
-            "Discover domain namespaces and inspect active/superseded/retracted/contested counts and latest timestamps.",
+            "Discover domain namespaces, hierarchical subtree rollups, active scope-inheritance rules, and per-namespace epistemic counts and timestamps.",
             tool_schema::<NamespacesArgs>(),
             true,
             true,
@@ -383,7 +418,7 @@ fn build_tool_definitions() -> Vec<Tool> {
         make_tool(
             "memory_maintain",
             "Maintain Memory Store",
-            "Run store diagnostics, secret/graph scrub audit, Tantivy FTS rebuild, or JSONL snapshot export/import (supports SEP-2663 background task tracking via async_task=true).",
+            "Run store diagnostics, scoped secret/graph scrub audit, Tantivy FTS rebuild, scoped JSONL snapshot export/import, or append-only scope-inheritance rule management (supports SEP-2663 background task tracking via async_task=true).",
             tool_schema::<MaintainArgs>(),
             false,
             true,
@@ -490,6 +525,7 @@ async fn handle_remember(
                             SOFT_BODY_BYTES
                         ));
                     }
+                    warnings.extend(o.advisory_warnings);
                     json!({
                         "id": o.item.id,
                         "created_at_ms": o.item.created_at_ms,
@@ -550,16 +586,18 @@ async fn handle_get(
     let include_history = args.include_history;
     let follow_supersedes = args.follow_supersedes;
     let neighbor_depth = args.neighbor_depth.unwrap_or(0).min(2);
+    let cross_scope_neighbors = args.cross_scope_neighbors;
     let q_engine = Arc::clone(query);
 
     let details = tokio::task::spawn_blocking(move || {
-        q_engine.get_memories(
+        q_engine.get_memories_with_options(
             &ids,
             include_relations,
             include_history,
             follow_supersedes,
             as_of_ms,
             neighbor_depth,
+            cross_scope_neighbors,
         )
     })
     .await
@@ -595,6 +633,18 @@ async fn handle_query(
         }
         None => None,
     };
+    if args.fallback_namespaces.len() > MAX_FALLBACK_NAMESPACES {
+        return Err(McpError::invalid_params(
+            format!("fallback_namespaces may contain at most {MAX_FALLBACK_NAMESPACES} entries"),
+            None,
+        ));
+    }
+    let mut fallback_namespaces = Vec::with_capacity(args.fallback_namespaces.len());
+    for raw in &args.fallback_namespaces {
+        fallback_namespaces.push(
+            Namespace::parse(raw).map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+        );
+    }
     let date_from_ms = match args.date_from.as_deref() {
         Some(raw) => Some(
             parse_date_bound(raw, false)
@@ -622,6 +672,10 @@ async fn handle_query(
         seed_id,
         namespace,
         include_sub_namespaces: args.include_sub_namespaces,
+        include_ancestors: args.include_ancestors,
+        fallback_namespaces,
+        use_scope_rules: args.use_scope_rules,
+        allow_cross_scope_activation: args.allow_cross_scope_activation,
         reference: args.reference.map(|r| RefQuery {
             kind: r.kind.map(RefKindFilter::to_kind_byte),
             value: r.value,
@@ -757,21 +811,24 @@ async fn handle_link(
             }))
             .into());
         };
-        let ns = args.namespace.as_deref().unwrap_or("default");
-        let parsed_ns =
-            Namespace::parse(ns).map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-        Some((rationale.to_owned(), parsed_ns.as_str().to_owned()))
+        let explicit_ns = match args.namespace.as_deref() {
+            Some(raw) => Some(
+                Namespace::parse(raw).map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+            ),
+            None => None,
+        };
+        Some((rationale.to_owned(), explicit_ns))
     } else {
         None
     };
 
-    if store.node_meta(to_id).is_none() {
+    let Some(target_meta) = store.node_meta(to_id) else {
         return Ok(CallToolResult::structured_error(json!({
             "error": "memory_not_found",
             "message": format!("target memory {to_id} does not exist"),
         }))
         .into());
-    }
+    };
     if let Some(fid) = parsed_from
         && store.node_meta(fid).is_none()
     {
@@ -819,12 +876,18 @@ async fn handle_link(
     }
 
     let Some(from_id) = parsed_from else {
-        let Some((rationale_owned, ns_owned)) = validated_inline_anchor else {
+        let Some((rationale_owned, explicit_ns)) = validated_inline_anchor else {
             return Err(McpError::internal_error(
                 "inline anchor validation missing".to_owned(),
                 None,
             ));
         };
+        // Inherit `to_id`'s namespace by default so inline supersession/scope anchors never
+        // disappear into `"default"` outside the target's scope.
+        let ns_owned = explicit_ns
+            .unwrap_or_else(|| target_meta.namespace.clone())
+            .as_str()
+            .to_owned();
         let draft = MemoryDraft {
             summary: None,
             body: Some(rationale_owned),
@@ -909,10 +972,25 @@ async fn handle_context(
         }
         None => None,
     };
+    if args.fallback_namespaces.len() > MAX_FALLBACK_NAMESPACES {
+        return Err(McpError::invalid_params(
+            format!("fallback_namespaces may contain at most {MAX_FALLBACK_NAMESPACES} entries"),
+            None,
+        ));
+    }
+    let mut fallback_namespaces = Vec::with_capacity(args.fallback_namespaces.len());
+    for raw in &args.fallback_namespaces {
+        fallback_namespaces.push(
+            Namespace::parse(raw).map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+        );
+    }
     let session_id = extract_session_id(args.session_id.as_deref(), params.meta.as_ref());
 
     let req = ContextRequest {
         namespace,
+        include_ancestors: args.include_ancestors,
+        fallback_namespaces,
+        use_scope_rules: args.use_scope_rules,
         session_id,
         git_branch: args.git_branch,
         active_files: args.active_files,
@@ -941,15 +1019,32 @@ async fn handle_namespaces(
         }
         None => None,
     };
+    let include_rollups = args.include_rollups;
     let s = Arc::clone(store);
-    let list = tokio::task::spawn_blocking(move || s.namespace_stats(prefix.as_ref()))
-        .await
-        .map_err(|e| {
-            McpError::internal_error(format!("memory_namespaces task failed: {e}"), None)
-        })?;
+    let (mut namespaces, rollups, scope_rules) = tokio::task::spawn_blocking(move || {
+        let (concrete, rollups) = s.namespace_stats_with_rollups(prefix.as_ref());
+        let rules = s.active_scope_links(prefix.as_ref(), None);
+        (concrete, rollups, rules)
+    })
+    .await
+    .map_err(|e| McpError::internal_error(format!("memory_namespaces task failed: {e}"), None))?;
+
+    if include_rollups {
+        let mut merged: BTreeMap<String, mindex_store::NamespaceInfo> = namespaces
+            .into_iter()
+            .map(|n| (n.namespace.clone(), n))
+            .collect();
+        for rollup in &rollups {
+            merged.insert(rollup.namespace.clone(), rollup.clone());
+        }
+        namespaces = merged.into_values().collect();
+    }
+
     Ok(CallToolResult::structured(json!({
-        "namespaces": list,
-        "count": list.len(),
+        "namespaces": namespaces,
+        "rollups": rollups,
+        "scope_rules": scope_rules,
+        "count": namespaces.len(),
     })))
 }
 
@@ -961,15 +1056,14 @@ async fn handle_maintain(
     params: CallToolRequestParams,
 ) -> Result<CallToolResponse, McpError> {
     let args: MaintainArgs = decode_args(&params)?;
+    let session_id = extract_session_id(args.session_id.as_deref(), params.meta.as_ref());
     if args.async_task && client_supports_tasks {
         let store_bg = Arc::clone(store);
-        let action = args.action;
-        let path = args.path.clone();
         let options = TaskOptions::new()
-            .with_status_message(format!("running mindex maintenance: {action:?}"));
+            .with_status_message(format!("running mindex maintenance: {:?}", args.action));
         let task = tasks.spawn(options, move |_ctx| {
             Box::pin(async move {
-                run_maintain_action(&store_bg, action, path.as_deref(), allow_external_paths)
+                run_maintain_action(&store_bg, args, session_id, allow_external_paths)
                     .await
                     .map_err(TaskExit::Error)
             })
@@ -977,13 +1071,7 @@ async fn handle_maintain(
         return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
     }
 
-    let result = run_maintain_action(
-        store,
-        args.action,
-        args.path.as_deref(),
-        allow_external_paths,
-    )
-    .await?;
+    let result = run_maintain_action(store, args, session_id, allow_external_paths).await?;
     Ok(result.into())
 }
 
@@ -1116,11 +1204,18 @@ async fn resolve_maintain_path_async(
 
 async fn run_maintain_action(
     store: &Arc<MemoryStore>,
-    action: MaintainAction,
-    path: Option<&str>,
+    args: MaintainArgs,
+    session_id: Option<String>,
     allow_external_paths: bool,
 ) -> Result<CallToolResult, McpError> {
-    match action {
+    let scope_ns = match args.namespace.as_deref() {
+        Some(raw) => {
+            Some(Namespace::parse(raw).map_err(|e| McpError::invalid_params(e.to_string(), None))?)
+        }
+        None => None,
+    };
+
+    match args.action {
         MaintainAction::Stats => {
             let stats = store.stats();
             Ok(CallToolResult::structured(json!(stats)))
@@ -1132,15 +1227,18 @@ async fn run_maintain_action(
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             let stats = store.stats();
             let s = Arc::clone(store);
-            let report = tokio::task::spawn_blocking(move || s.scrub())
+            let ns_clone = scope_ns.clone();
+            let report = tokio::task::spawn_blocking(move || s.scrub_scoped(ns_clone.as_ref()))
                 .await
                 .map_err(|e| McpError::internal_error(format!("scrub task failed: {e}"), None))?
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             Ok(CallToolResult::structured(json!({
                 "action": "scrub",
+                "namespace": scope_ns.as_ref().map(Namespace::as_str),
                 "stats": stats,
                 "scanned_items": report.scanned_items,
                 "scanned_edges": report.scanned_edges,
+                "scanned_scope_rules": report.scanned_scope_rules,
                 "findings": report.findings,
                 "clean": report.findings.is_empty(),
                 "audited_at_ms": Utc::now().timestamp_millis().max(0),
@@ -1159,7 +1257,7 @@ async fn run_maintain_action(
         MaintainAction::ExportJsonl => {
             let resolved = match resolve_maintain_path_async(
                 store,
-                path,
+                args.path.as_deref(),
                 allow_external_paths,
                 "export_jsonl",
             )
@@ -1170,20 +1268,24 @@ async fn run_maintain_action(
             };
             let s = Arc::clone(store);
             let export_path = resolved.clone();
-            let exported = tokio::task::spawn_blocking(move || s.export_jsonl(&export_path))
-                .await
-                .map_err(|e| McpError::internal_error(format!("export task failed: {e}"), None))?
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            let ns_clone = scope_ns.clone();
+            let exported = tokio::task::spawn_blocking(move || {
+                s.export_jsonl_scoped(&export_path, ns_clone.as_ref())
+            })
+            .await
+            .map_err(|e| McpError::internal_error(format!("export task failed: {e}"), None))?
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             Ok(CallToolResult::structured(json!({
                 "action": "export_jsonl",
                 "path": resolved.display().to_string(),
+                "namespace": scope_ns.as_ref().map(Namespace::as_str),
                 "records_exported": exported,
             })))
         }
         MaintainAction::ImportJsonl => {
             let resolved = match resolve_maintain_path_async(
                 store,
-                path,
+                args.path.as_deref(),
                 allow_external_paths,
                 "import_jsonl",
             )
@@ -1202,6 +1304,81 @@ async fn run_maintain_action(
                 "memories_imported": memories,
                 "edges_imported": edges,
             })))
+        }
+        MaintainAction::ScopeInherit | MaintainAction::ScopeUninherit => {
+            let Some(child_raw) = args.child_namespace.as_deref() else {
+                return Ok(CallToolResult::structured_error(json!({
+                    "error": "missing_child_namespace",
+                    "message": "child_namespace is required for scope_inherit/scope_uninherit",
+                })));
+            };
+            let Some(parent_raw) = args.parent_namespace.as_deref() else {
+                return Ok(CallToolResult::structured_error(json!({
+                    "error": "missing_parent_namespace",
+                    "message": "parent_namespace is required for scope_inherit/scope_uninherit",
+                })));
+            };
+            let child = Namespace::parse(child_raw)
+                .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+            let parent = Namespace::parse(parent_raw)
+                .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+            let rule_action = if matches!(args.action, MaintainAction::ScopeInherit) {
+                ScopeRuleAction::Inherit
+            } else {
+                ScopeRuleAction::Uninherit
+            };
+            match store
+                .set_scope_rule(
+                    child.clone(),
+                    parent,
+                    rule_action,
+                    session_id,
+                    args.rationale,
+                )
+                .await
+            {
+                Ok(rule) => {
+                    let effective = store.resolve_inherited_scopes(&child, None);
+                    Ok(CallToolResult::structured(json!({
+                        "action": if matches!(rule_action, ScopeRuleAction::Inherit) { "scope_inherit" } else { "scope_uninherit" },
+                        "rule": rule,
+                        "effective_inherited": effective
+                            .into_iter()
+                            .map(|(ns, hop)| json!({ "namespace": ns, "hop": hop }))
+                            .collect::<Vec<_>>(),
+                    })))
+                }
+                Err(err) => Ok(CallToolResult::structured_error(json!({
+                    "error": "scope_rule_rejected",
+                    "message": err.to_string(),
+                }))),
+            }
+        }
+        MaintainAction::ScopeRules => {
+            let s = Arc::clone(store);
+            let ns_clone = scope_ns.clone();
+            let include_history = args.include_history;
+            let (active, history) = tokio::task::spawn_blocking(move || {
+                let active = s.active_scope_links(ns_clone.as_ref(), None);
+                let history = if include_history {
+                    s.scope_rules_history(ns_clone.as_ref())
+                } else {
+                    Vec::new()
+                };
+                (active, history)
+            })
+            .await
+            .map_err(|e| McpError::internal_error(format!("scope_rules task failed: {e}"), None))?;
+            let mut payload = json!({
+                "action": "scope_rules",
+                "namespace": scope_ns.as_ref().map(Namespace::as_str),
+                "active_rules": active,
+                "count": active.len(),
+            });
+            if include_history && let Some(map) = payload.as_object_mut() {
+                map.insert("history".to_owned(), json!(history));
+            }
+            Ok(CallToolResult::structured(payload))
         }
     }
 }

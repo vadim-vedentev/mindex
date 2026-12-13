@@ -1,7 +1,8 @@
 use crate::epistemic::{EdgeAssertion, EdgeKind};
 use crate::error::CoreError;
 use crate::types::{
-    CaptureMode, CaptureSource, MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget,
+    CaptureMode, CaptureSource, MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget, ScopeRule,
+    ScopeRuleAction,
 };
 use regex::RegexSet;
 use std::sync::LazyLock;
@@ -122,6 +123,19 @@ pub fn scrub_edge(edge: &EdgeAssertion) -> Vec<&'static str> {
         collect_secret_matches(rat, &mut matched);
     }
     if let Some(ref sid) = edge.session_id {
+        collect_secret_matches(sid, &mut matched);
+    }
+    matched
+}
+
+/// Audits an existing persisted `ScopeRule` for secret patterns (used by `scrub`).
+#[must_use]
+pub fn scrub_scope_rule(rule: &ScopeRule) -> Vec<&'static str> {
+    let mut matched = Vec::new();
+    if let Some(ref rat) = rule.rationale {
+        collect_secret_matches(rat, &mut matched);
+    }
+    if let Some(ref sid) = rule.session_id {
         collect_secret_matches(sid, &mut matched);
     }
     matched
@@ -435,6 +449,45 @@ pub fn validate_edge_record(edge: &EdgeAssertion) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Validates structural invariants and bounds of an already-materialized `ScopeRule`
+/// without scanning for secrets.
+pub fn validate_scope_rule_structure(rule: &ScopeRule) -> Result<(), CoreError> {
+    let parsed_child = Namespace::parse(rule.child.as_str())?;
+    if parsed_child.as_str() != rule.child.as_str() {
+        return Err(CoreError::InvalidNamespace(rule.child.as_str().to_owned()));
+    }
+    let parsed_parent = Namespace::parse(rule.parent.as_str())?;
+    if parsed_parent.as_str() != rule.parent.as_str() {
+        return Err(CoreError::InvalidNamespace(rule.parent.as_str().to_owned()));
+    }
+    if rule.child == rule.parent {
+        return Err(CoreError::InvalidScopeRule(format!(
+            "namespace '{}' cannot inherit from itself",
+            rule.child
+        )));
+    }
+    validate_rationale_len(rule.rationale.as_deref())?;
+    validate_metadata_field(
+        "session_id",
+        rule.session_id.as_deref(),
+        MAX_SESSION_ID_BYTES,
+        true,
+    )?;
+    Ok(())
+}
+
+/// Validates an already-materialized `ScopeRule` record (e.g., during JSONL import).
+pub fn validate_scope_rule_record(rule: &ScopeRule) -> Result<(), CoreError> {
+    validate_scope_rule_structure(rule)?;
+    if let Some(ref rat) = rule.rationale {
+        scan_secrets(rat)?;
+    }
+    if let Some(ref sid) = rule.session_id {
+        scan_secrets(sid)?;
+    }
+    Ok(())
+}
+
 /// Computes an exact normalized content hash for `capture_mode = auto` duplicate suppression.
 #[must_use]
 pub fn compute_content_hash(
@@ -447,6 +500,17 @@ pub fn compute_content_hash(
     let ns_bytes = namespace.as_str().as_bytes();
     hasher.update(&(ns_bytes.len() as u64).to_le_bytes());
     hasher.update(ns_bytes);
+    hasher.update(&[kind.to_byte()]);
+    update_collapsed_ws_lower(&mut hasher, summary);
+    update_collapsed_ws_lower(&mut hasher, body);
+    hasher.digest()
+}
+
+/// Computes a namespace-independent normalized content hash (`kind + summary + body`)
+/// used for advisory ancestor/inherited exact-duplicate checks.
+#[must_use]
+pub fn compute_scope_free_content_hash(kind: MemoryKind, summary: &str, body: &str) -> u64 {
+    let mut hasher = Xxh3::new();
     hasher.update(&[kind.to_byte()]);
     update_collapsed_ws_lower(&mut hasher, summary);
     update_collapsed_ws_lower(&mut hasher, body);
@@ -629,6 +693,28 @@ pub fn build_edge_assertion(
         session_id,
         rationale,
     })
+}
+
+/// Helper for constructing and validating an immutable append-only `ScopeRule`.
+pub fn build_scope_rule(
+    child: Namespace,
+    parent: Namespace,
+    action: ScopeRuleAction,
+    session_id: Option<String>,
+    rationale: Option<String>,
+) -> Result<ScopeRule, CoreError> {
+    let id = MemoryId::new();
+    let rule = ScopeRule {
+        created_at_ms: id.timestamp_ms(),
+        id,
+        child,
+        parent,
+        action,
+        session_id,
+        rationale,
+    };
+    validate_scope_rule_record(&rule)?;
+    Ok(rule)
 }
 
 /// Ensures `CaptureMode::Explicit` is respected clearly.

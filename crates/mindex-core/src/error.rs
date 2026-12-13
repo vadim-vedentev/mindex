@@ -48,4 +48,7 @@ pub enum CoreError {
         len: usize,
         max: usize,
     },
+
+    #[error("invalid scope rule: {0}")]
+    InvalidScopeRule(String),
 }

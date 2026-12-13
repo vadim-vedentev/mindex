@@ -20,14 +20,14 @@ Every query resolves through a single unified `MemoryQuery` pipeline regardless 
 
 ## 2. Two-Stage Retrieval & Spreading Activation
 
-### Stage 1: Seed Candidate Generation
-1. Compute `effective_date_to = min(date_to_ms, as_of_ms)` so newer records cannot starve historical `as_of` recall. Compute candidate set $C_{\text{lex}}$ from `Tantivy` + `HotDeltaBuffer` when `query` is present, pushing `namespace`, `kind`, exact `tags`, and `[date_from_ms, effective_date_to]` predicates directly into `search_lexical`.
-   - When BOTH `query` AND `reference` are supplied (`has_lexical && reference.is_some()`), normalize `FileSpan` paths, widen the lexical candidate cap, strictly intersect with `scan_by_reference` (reusing the scanned `ref_set` in Stage 3 so expanded neighbors also obey `reference`), and evaluate uncovered `ref_ids` using `tokenize_code_ident` across `summary`, `tags`, `references`, and `body` weighted by canonical `BOOST_SUMMARY` (`2.5`), `BOOST_TAGS` (`2.0`), `BOOST_REFS` (`1.5`), and `BOOST_BODY` (`1.0`) when global lexical hits are crowded out by noise.
-2. If `query` is `None` and `seed_id` is `None`: adaptively probe `collect_filtered_seeds` from the most selective `KvBackend` index (`reference` -> `tags` + `namespace` -> `namespace` -> `date`, bounded by `effective_date_to`), verifying all secondary non-reference filters in RAM (`matches_non_ref_filters`, ignoring empty/whitespace tags).
-3. If `seed_id` is supplied and existed at `as_of_ms`: inject `(seed_id, activation = 1.0)` directly; discovered neighbors still enforce explicit `namespace`, `kind`, `tags`, `date`, and `reference` filters during Stage 3.
+### Stage 1: Layered Scope Resolution & Seed Candidate Generation
+1. Resolve a layered `ScopeFilter` from `q.namespace` (`include_sub_namespaces`, `include_ancestors`), persisted `0x0B` `ScopeRule` inheritance edges at `as_of_ms` (when `use_scope_rules = true`, default `true`), and explicit `fallback_namespaces`. Compute `effective_date_to = min(date_to_ms, as_of_ms)` so newer records cannot starve historical `as_of` recall. Compute candidate set $C_{\text{lex}}$ from `Tantivy` + `HotDeltaBuffer` when `query` is present, pushing the full multi-layer `ScopeFilter` (`BooleanQuery(Should)` across `namespace_prefix` + ancestor/exact `namespace_exact`), `kind`, exact `tags`, and `[date_from_ms, effective_date_to]` predicates directly into `search_lexical_scoped`.
+   - When BOTH `query` AND `reference` are supplied (`has_lexical && reference.is_some()`), normalize `FileSpan` paths, widen the lexical candidate cap, strictly intersect with `scan_by_reference_scoped` (filtering by `ScopeFilter` before truncation and reusing the scanned `ref_set` in Stage 3 so expanded neighbors also obey `reference`), and evaluate uncovered `ref_ids` using `tokenize_code_ident` across `summary`, `tags`, `references`, and `body` weighted by canonical `BOOST_SUMMARY` (`2.5`), `BOOST_TAGS` (`2.0`), `BOOST_REFS` (`1.5`), and `BOOST_BODY` (`1.0`) when global lexical hits are crowded out by noise.
+2. If `query` is `None` and `seed_id` is `None`: adaptively probe `collect_filtered_seeds` from the most selective `KvBackend` index (`reference` scoped -> `tags` + `scope` -> `scope` via `scan_by_scope` -> `date`, bounded by `effective_date_to`), verifying all secondary non-reference filters in RAM (`matches_non_ref_filters`, ignoring empty/whitespace tags).
+3. If `seed_id` is supplied and existed at `as_of_ms`: inject `(seed_id, activation = 1.0)` directly; discovered neighbors still enforce the resolved `ScopeFilter` and explicit `kind`, `tags`, `date`, and `reference` filters during Stage 2/3.
 
-### Stage 2: Associative Spreading Activation (`associate_depth`: default `1`, range `0..=3`)
-Starting from normalized initial activations $A_0(u) \in [0, 1]$ on seed nodes, propagate energy through `HotGraphCache` in bounded BFS frontier waves ($d = 1 \dots \text{associate\_depth}$), tracking a `closed` set (never re-queuing closed nodes into `next_frontier`) and breaking recency/weight ties deterministically using timestamp order:
+### Stage 2: Scope-Bounded Associative Spreading Activation (`associate_depth`: default `1`, range `0..=3`)
+Starting from normalized initial activations $A_0(u) \in [0, 1]$ on seed nodes, propagate energy through `HotGraphCache` in bounded BFS frontier waves ($d = 1 \dots \text{associate\_depth}$), tracking a `closed` set (never re-queuing closed nodes into `next_frontier`) and breaking recency/weight ties deterministically using timestamp order. When a query is scoped and `allow_cross_scope_activation == false` (default), both typed edge expansion and `shared_reference_peers_scoped` skip out-of-scope peers **before** applying `MAX_EDGE_FANOUT` (`32`), `MAX_REF_PEERS_PER_REF` (`8`), or `frontier.truncate(64)` — preventing cross-namespace frontier crowding, hop-2 bounce-back, and foreign `MemoryId` leakage in `association_reasons`:
 
 $$A_{\text{next}}(v) = 1 - \big(1 - A_{\text{curr}}(v)\big)\big(1 - A_{\text{curr}}(u) \cdot \alpha \cdot w(\text{kind}(u \to v))\big)$$
 
@@ -61,19 +61,20 @@ Each expanded result records an `AssociationReason` (e.g., `"2-hop caused_by via
   - `contested_only` / `tasks_open`: focused filters for agent triage and session wrap-up.
 - **Temporal Time-Travel (`as_of: Option<u64>`):**
   - Filters out memories with `created_at_ms > as_of` and recomputes `EffectiveState` + 1-hop `card.edges` using only edges with `created_at_ms <= as_of`.
-- **Single-Snapshot Reads (`get_memories`) & Session Context (`context_bundle`):**
-  - `QueryEngine<B: KvBackend = SurrealKvBackend>` is generic over `KvBackend`. `get_memories` fetches resolved IDs via batched `get_many` and edges via `get_edge_details_many`; `context_bundle` uses exact reference matching (`RefMatchMode::Exact`) for `active_files`, `git_branch`, and `session_id` (eliminating substring collisions like `s1` vs `s10`), strictly scopes candidates to `req.namespace`, boosts `Verified` trust, prioritizes open `Task`s, and accurately reports `truncated`.
+- **Single-Snapshot Reads (`get_memories`) & Layered Session Context (`context_bundle`):**
+  - `QueryEngine<B: KvBackend = SurrealKvBackend>` is generic over `KvBackend`. `get_memories` fetches resolved IDs via batched `get_many`, edges via `get_edge_details_many`, surfaces live `scope_qualifiers` from incoming `EdgeKind::Scopes` edges, and scopes optional `neighbor_depth > 0` lookups to the item's namespace lineage (`include_ancestors: true`, `use_scope_rules: true`) unless `cross_scope_neighbors` is requested.
+  - `context_bundle` builds a layered `ScopeFilter` from `req.namespace` (defaulting `include_ancestors = true`, `use_scope_rules = true`) + `req.fallback_namespaces`, performs scope-filtered reference scans **before** capping limits (`RefMatchMode::Exact` for `active_files`/`session_id`, and `Exact("branch:{b}")` + `Prefix("branch:{b}@")` for repo-qualified and legacy `git_branch` refs), scans recent decisions/pitfalls/open tasks across the full resolved scope chain via `scan_by_scope` scaled by `scope.specificity_weight`, boosts `Verified` trust, prioritizes open `Task`s, and accurately reports `truncated`.
 
 ---
 
 ## 4. Final Ranking Score
 
-For every candidate surviving filters:
+For every candidate surviving filters, let $S_{\text{scope}}(m) \in [0.55, 1.0]$ be `ScopeFilter::specificity_weight(m.namespace)` (`1.0` for unscoped, primary namespace, or descendants; `0.85^d` for upward ancestors or inherited/fallback hops):
 
 - **With lexical `query` (`has_lexical == true`):**
-  $$\text{Score}(m) = 0.45 \cdot \text{BM25}_{\text{norm}}(m) + 0.30 \cdot \text{Activation}(m) + 0.15 \cdot \text{Recency}(m) + 0.10 \cdot \text{EpistemicTrust}(m)$$
+  $$\text{Score}(m) = S_{\text{scope}}(m) \cdot \big(0.45 \cdot \text{BM25}_{\text{norm}}(m) + 0.30 \cdot \text{Activation}(m) + 0.15 \cdot \text{Recency}(m) + 0.10 \cdot \text{EpistemicTrust}(m)\big)$$
 - **Without lexical `query` (`has_lexical == false`):**
-  $$\text{Score}(m) = 0.50 \cdot \text{Activation}(m) + 0.30 \cdot \text{Recency}(m) + 0.20 \cdot \text{EpistemicTrust}(m)$$
+  $$\text{Score}(m) = S_{\text{scope}}(m) \cdot \big(0.50 \cdot \text{Activation}(m) + 0.30 \cdot \text{Recency}(m) + 0.20 \cdot \text{EpistemicTrust}(m)\big)$$
 
 - **$\text{BM25}_{\text{norm}}$**: Saturation normalized (`score / (score + 2.0)`) lexical relevance (`0` if filter-only query).
 - **$\text{Activation}$**: Bounded noisy-OR spreading activation energy from Stage 2.

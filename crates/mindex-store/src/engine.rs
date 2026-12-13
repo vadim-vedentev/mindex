@@ -1,21 +1,26 @@
 use crate::backend::{Durability, KvBackend, KvIterator, KvReadTx, KvWriteTx, SurrealKvBackend};
-use crate::codec::{decode_edge, decode_item, encode_edge, encode_item};
+use crate::codec::{
+    decode_edge, decode_item, decode_scope_rule, encode_edge, encode_item, encode_scope_rule,
+};
 use crate::error::StoreError;
 use crate::fts::{CommitHook, FtsIndex};
 use crate::hot_cache::{
-    CompactNodeMeta, HotDeltaBuffer, HotGraphCache, NamespaceInfo, RefMatchMode,
+    ActiveScopeLink, CompactNodeMeta, HotDeltaBuffer, HotGraphCache, NamespaceInfo, RefMatchMode,
 };
 use crate::keys::{
     META_SCHEMA_VERSION, META_TANTIVY_WATERMARK, PREFIX_EDGE, PREFIX_EDGE_IN, PREFIX_EDGE_OUT,
-    PREFIX_FTS_PENDING, PREFIX_MEM, PREFIX_REF, SCHEMA_VERSION_V2, date_bounds, date_key,
-    date_value, decode_ulid_suffix, edge_in_key, edge_key, edge_out_key, fts_pending_key, mem_key,
-    ns_date_bounds, ns_key, prefix_upper_bound, ref_key, tag_key, tag_prefix,
+    PREFIX_FTS_PENDING, PREFIX_MEM, PREFIX_REF, PREFIX_SCOPE_RULE, SCHEMA_VERSION_V2, date_bounds,
+    date_key, date_value, decode_ulid_suffix, edge_in_key, edge_key, edge_out_key, fts_pending_key,
+    mem_key, ns_date_bounds, ns_key, prefix_upper_bound, ref_key, scope_rule_key, tag_key,
+    tag_prefix,
 };
 use mindex_core::{
     CaptureMode, CompactEdge, CoreError, EdgeAssertion, EdgeKind, EffectiveState, MemoryCard,
-    MemoryDraft, MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget, build_edge_assertion,
-    hamming_distance, scrub_edge, scrub_item, validate_and_build, validate_edge_record,
-    validate_edge_structure, validate_item_record, validate_item_structure,
+    MemoryDraft, MemoryId, MemoryItem, MemoryKind, Namespace, RefTarget, ScopeFilter, ScopeRule,
+    ScopeRuleAction, build_edge_assertion, build_scope_rule, compute_scope_free_content_hash,
+    hamming_distance, scrub_edge, scrub_item, scrub_scope_rule, validate_and_build,
+    validate_edge_record, validate_edge_structure, validate_item_record, validate_item_structure,
+    validate_scope_rule_record, validate_scope_rule_structure,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -68,6 +73,8 @@ pub struct RememberOutcome {
     pub effective_state: EffectiveState,
     pub deduplicated_of: Option<MemoryId>,
     pub edges_created: Vec<MemoryId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisory_warnings: Vec<String>,
 }
 
 /// Summary metrics for `memory_maintain` diagnostics.
@@ -78,6 +85,8 @@ pub struct StoreStats {
     pub total_edges: usize,
     pub pending_fts_docs: usize,
     pub namespaces: usize,
+    #[serde(default)]
+    pub scope_rules: usize,
 }
 
 /// Single secret finding detected by [`MemoryStore::scrub`].
@@ -93,7 +102,15 @@ pub struct ScrubFinding {
 pub struct ScrubReport {
     pub scanned_items: usize,
     pub scanned_edges: usize,
+    #[serde(default)]
+    pub scanned_scope_rules: usize,
     pub findings: Vec<ScrubFinding>,
+}
+
+struct ParsedJsonlSnapshot {
+    memories: Vec<MemoryItem>,
+    edges: Vec<EdgeAssertion>,
+    scope_rules: Vec<ScopeRule>,
 }
 
 /// Export/import JSONL line record.
@@ -102,6 +119,7 @@ pub struct ScrubReport {
 enum JsonlRecord {
     Memory(MemoryItem),
     Edge(EdgeAssertion),
+    ScopeRule(ScopeRule),
 }
 
 /// Hybrid KV + `Tantivy` + lock-free RAM associative memory engine.
@@ -208,6 +226,16 @@ impl<B: KvBackend> MemoryStore<B> {
                     iter.next()?;
                 }
             }
+            {
+                let mut iter = tx.range(&[PREFIX_SCOPE_RULE], &[PREFIX_SCOPE_RULE + 1])?;
+                iter.seek_first()?;
+                while iter.valid() {
+                    let raw = iter.value_ref()?;
+                    let rule = decode_scope_rule(&raw)?;
+                    let _ = hot_graph.insert_scope_rule(rule);
+                    iter.next()?;
+                }
+            }
 
             if !force_full_rebuild {
                 let mut iter = tx.range(&[PREFIX_FTS_PENDING], &[PREFIX_FTS_PENDING + 1])?;
@@ -306,6 +334,68 @@ impl<B: KvBackend> MemoryStore<B> {
         (xxh3_64(ns.as_str().as_bytes()) as usize) % DEDUP_STRIPES
     }
 
+    fn collect_advisory_warnings(
+        &self,
+        item: &MemoryItem,
+        auto_mode: bool,
+        intra_scope_free: Option<&HashMap<u64, Vec<(MemoryId, Namespace)>>>,
+        excluded: Option<&HashSet<MemoryId>>,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if !item.namespace.is_canonical_root() {
+            warnings.push(format!(
+                "non-canonical namespace root '{}' in '{}'; preferred roots: {}",
+                item.namespace.root_segment(),
+                item.namespace,
+                Namespace::CANONICAL_ROOTS.join(", ")
+            ));
+        }
+        if auto_mode {
+            let scope_free_hash =
+                compute_scope_free_content_hash(item.kind, &item.summary, &item.body);
+            let ancestors = item.namespace.ancestors();
+            let inherited: Vec<Namespace> = self
+                .hot_graph
+                .resolve_inherited_scopes(&item.namespace, None)
+                .into_iter()
+                .map(|(ns, _)| ns)
+                .collect();
+
+            let mut inherited_dup = None;
+            if let Some(intra_map) = intra_scope_free
+                && let Some(cands) = intra_map.get(&scope_free_hash)
+            {
+                for (cand_id, cand_ns) in cands.iter().rev() {
+                    if excluded.is_some_and(|ex| ex.contains(cand_id)) || cand_ns == &item.namespace
+                    {
+                        continue;
+                    }
+                    let matches_anc = ancestors.iter().any(|a| cand_ns == a);
+                    let matches_inh = inherited.iter().any(|inh| cand_ns.matches_prefix(inh));
+                    if matches_anc || matches_inh {
+                        inherited_dup = Some((*cand_id, cand_ns.clone()));
+                        break;
+                    }
+                }
+            }
+            if inherited_dup.is_none() {
+                inherited_dup = self.hot_graph.find_inherited_exact_duplicate(
+                    &item.namespace,
+                    scope_free_hash,
+                    &ancestors,
+                    &inherited,
+                    excluded,
+                );
+            }
+            if let Some((dup_id, dup_ns)) = inherited_dup {
+                warnings.push(format!(
+                    "identical active memory {dup_id} already exists in ancestor/inherited scope '{dup_ns}'"
+                ));
+            }
+        }
+        warnings
+    }
+
     /// Stores a single memory item using non-blocking parallel writes (`Explicit`) or
     /// namespace-striped atomic deduplication (`Auto`).
     pub async fn remember(&self, draft: MemoryDraft) -> Result<RememberOutcome, StoreError> {
@@ -337,6 +427,7 @@ impl<B: KvBackend> MemoryStore<B> {
                     effective_state: state,
                     deduplicated_of: Some(existing_id),
                     edges_created: Vec::new(),
+                    advisory_warnings: Vec::new(),
                 });
             }
             return Err(StoreError::MemoryNotFound(existing_id));
@@ -347,6 +438,8 @@ impl<B: KvBackend> MemoryStore<B> {
                 return Err(StoreError::MemoryNotFound(edge.to));
             }
         }
+
+        let advisory_warnings = self.collect_advisory_warnings(&item, auto_mode, None, None);
 
         let enqueue_epoch = self.fts.current_epoch();
         let mut tx = self.begin_write_tx()?;
@@ -378,6 +471,7 @@ impl<B: KvBackend> MemoryStore<B> {
             effective_state: state,
             deduplicated_of: None,
             edges_created,
+            advisory_warnings,
         })
     }
 
@@ -422,6 +516,7 @@ impl<B: KvBackend> MemoryStore<B> {
             Persist {
                 item: Arc<MemoryItem>,
                 edges: Vec<EdgeAssertion>,
+                advisory_warnings: Vec<String>,
             },
             Dedup {
                 target_id: MemoryId,
@@ -432,6 +527,7 @@ impl<B: KvBackend> MemoryStore<B> {
         let mut accepted_ids = HashSet::new();
         let mut intra_items: HashMap<MemoryId, Arc<MemoryItem>> = HashMap::new();
         let mut intra_exact: HashMap<(u64, u64), MemoryId> = HashMap::new();
+        let mut intra_scope_free: HashMap<u64, Vec<(MemoryId, Namespace)>> = HashMap::new();
         let mut intra_simhash: HashMap<Namespace, Vec<(MemoryId, u64)>> = HashMap::new();
         let mut intra_inactive: HashSet<MemoryId> = HashSet::new();
         let mut persist_count = 0_usize;
@@ -490,11 +586,27 @@ impl<B: KvBackend> MemoryStore<B> {
                 }
             }
 
+            let advisory_warnings = self.collect_advisory_warnings(
+                &entry.item,
+                entry.auto_mode,
+                Some(&intra_scope_free),
+                Some(&intra_inactive),
+            );
+
             let id = entry.item.id;
             let ns_hash = xxh3_64(entry.item.namespace.as_str().as_bytes());
+            let scope_free_hash = compute_scope_free_content_hash(
+                entry.item.kind,
+                &entry.item.summary,
+                &entry.item.body,
+            );
             let item_arc = Arc::new(entry.item);
             accepted_ids.insert(id);
             intra_exact.insert((ns_hash, item_arc.content_hash), id);
+            intra_scope_free
+                .entry(scope_free_hash)
+                .or_default()
+                .push((id, item_arc.namespace.clone()));
             intra_simhash
                 .entry(item_arc.namespace.clone())
                 .or_default()
@@ -504,6 +616,7 @@ impl<B: KvBackend> MemoryStore<B> {
             slots.push(Slot::Persist {
                 item: item_arc,
                 edges: entry.edges,
+                advisory_warnings,
             });
         }
 
@@ -512,7 +625,7 @@ impl<B: KvBackend> MemoryStore<B> {
         if persist_count > 0 {
             let mut tx = self.begin_write_tx()?;
             for slot in &slots {
-                if let Slot::Persist { item, edges } = slot {
+                if let Slot::Persist { item, edges, .. } = slot {
                     write_item_to_tx(&mut tx, item)?;
                     for edge in edges {
                         write_edge_to_tx(&mut tx, edge)?;
@@ -563,7 +676,11 @@ impl<B: KvBackend> MemoryStore<B> {
         let mut outcomes = Vec::with_capacity(slots.len());
         for slot in slots {
             match slot {
-                Slot::Persist { item, edges } => {
+                Slot::Persist {
+                    item,
+                    edges,
+                    advisory_warnings,
+                } => {
                     let state = self.hot_graph.effective_state(item.id, None);
                     let edges_created = edges.into_iter().map(|e| e.id).collect();
                     outcomes.push(RememberOutcome {
@@ -571,6 +688,7 @@ impl<B: KvBackend> MemoryStore<B> {
                         effective_state: state,
                         deduplicated_of: None,
                         edges_created,
+                        advisory_warnings,
                     });
                 }
                 Slot::Dedup { target_id } => {
@@ -589,6 +707,7 @@ impl<B: KvBackend> MemoryStore<B> {
                         effective_state: state,
                         deduplicated_of: Some(target_id),
                         edges_created: Vec::new(),
+                        advisory_warnings: Vec::new(),
                     });
                 }
             }
@@ -619,6 +738,67 @@ impl<B: KvBackend> MemoryStore<B> {
 
         let target_state = self.hot_graph.insert_edge(&edge);
         Ok((edge, target_state))
+    }
+
+    /// Appends an immutable `0x0B` scope-inheritance assertion (`Inherit` or `Uninherit`).
+    pub async fn set_scope_rule(
+        &self,
+        child: Namespace,
+        parent: Namespace,
+        action: ScopeRuleAction,
+        session_id: Option<String>,
+        rationale: Option<String>,
+    ) -> Result<ScopeRule, StoreError> {
+        let rule = build_scope_rule(child, parent, action, session_id, rationale)?;
+        if rule.action == ScopeRuleAction::Inherit
+            && self
+                .hot_graph
+                .would_create_scope_cycle(&rule.child, &rule.parent)
+        {
+            return Err(StoreError::Core(CoreError::InvalidScopeRule(format!(
+                "adding '{} -> {}' would create an inheritance cycle",
+                rule.child, rule.parent
+            ))));
+        }
+
+        let mut tx = self.begin_write_tx()?;
+        write_scope_rule_to_tx(&mut tx, &rule)?;
+        tx.commit().await?;
+
+        let _ = self.hot_graph.insert_scope_rule(rule.clone());
+        Ok(rule)
+    }
+
+    /// Lists active folded scope-inheritance links optionally filtered by `child` prefix at `as_of_ms`.
+    #[must_use]
+    pub fn active_scope_links(
+        &self,
+        prefix: Option<&Namespace>,
+        as_of_ms: Option<u64>,
+    ) -> Vec<ActiveScopeLink> {
+        self.hot_graph.active_scope_links(prefix, as_of_ms)
+    }
+
+    /// Lists full append-only `ScopeRule` assertion history optionally filtered by `child` prefix.
+    #[must_use]
+    pub fn scope_rules_history(&self, prefix: Option<&Namespace>) -> Vec<ScopeRule> {
+        self.hot_graph.scope_rules_history(prefix)
+    }
+
+    /// Resolves effective persisted inherited scopes reachable from `root` at `as_of_ms`.
+    #[must_use]
+    pub fn resolve_inherited_scopes(
+        &self,
+        root: &Namespace,
+        as_of_ms: Option<u64>,
+    ) -> Vec<(Namespace, u8)> {
+        self.hot_graph.resolve_inherited_scopes(root, as_of_ms)
+    }
+
+    /// Collects live incoming `EdgeKind::Scopes` applicability qualifiers for `id` at `as_of_ms`.
+    #[must_use]
+    pub fn scope_qualifiers(&self, id: MemoryId, as_of_ms: Option<u64>) -> Vec<String> {
+        self.hot_graph.scope_qualifiers(id, as_of_ms)
     }
 
     /// Lock-free MVCC point read by `MemoryId`.
@@ -747,6 +927,17 @@ impl<B: KvBackend> MemoryStore<B> {
         self.hot_graph.shared_reference_peers(id, cap_per_ref)
     }
 
+    #[must_use]
+    pub fn shared_reference_peers_scoped(
+        &self,
+        id: MemoryId,
+        cap_per_ref: usize,
+        scope: Option<&ScopeFilter>,
+    ) -> Vec<(MemoryId, RefTarget)> {
+        self.hot_graph
+            .shared_reference_peers_scoped(id, cap_per_ref, scope)
+    }
+
     /// Scans reference index entries newest-first using substring containment semantics.
     pub fn scan_by_reference(
         &self,
@@ -766,16 +957,44 @@ impl<B: KvBackend> MemoryStore<B> {
         mode: RefMatchMode,
         limit: usize,
     ) -> Result<Vec<MemoryId>, StoreError> {
+        self.scan_by_reference_scoped(ref_kind, value_query, mode, limit, None)
+    }
+
+    /// Scans reference index entries newest-first while applying an optional [`ScopeFilter`]
+    /// BEFORE truncating to `limit`, preventing cross-namespace cap starvation on shared keys
+    /// such as `branch:main` or `Cargo.toml`.
+    pub fn scan_by_reference_scoped(
+        &self,
+        ref_kind: Option<u8>,
+        value_query: &str,
+        mode: RefMatchMode,
+        limit: usize,
+        scope: Option<&ScopeFilter>,
+    ) -> Result<Vec<MemoryId>, StoreError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let active_scope = scope.filter(|s| !s.is_unscoped());
         let needle = value_query.trim().to_ascii_lowercase();
+        let ram_cap = if active_scope.is_some() {
+            usize::MAX
+        } else {
+            limit
+        };
         let matched = self
             .hot_graph
-            .matching_ref_keys_with_mode(ref_kind, &needle, mode, limit);
+            .matching_ref_keys_with_mode(ref_kind, &needle, mode, ram_cap);
         if matched.is_empty() {
             return Ok(Vec::new());
         }
+
+        let in_scope = |id: MemoryId| -> bool {
+            active_scope.is_none_or(|s| {
+                self.hot_graph
+                    .node_meta(id)
+                    .is_some_and(|m| s.matches(&m.namespace))
+            })
+        };
 
         let mut seen = HashSet::new();
         let mut ids = Vec::new();
@@ -786,7 +1005,7 @@ impl<B: KvBackend> MemoryStore<B> {
                 truncated_keys.push((kind, canon, ram_peers.first().copied()));
             } else {
                 for id in ram_peers {
-                    if seen.insert(id) {
+                    if in_scope(id) && seen.insert(id) {
                         ids.push(id);
                     }
                 }
@@ -803,7 +1022,7 @@ impl<B: KvBackend> MemoryStore<B> {
                 prefix.extend_from_slice(canon.as_bytes());
                 prefix.push(0x00);
                 let mut bucket_ids = Vec::new();
-                collect_ulid_suffix_prefix(
+                collect_ulid_suffix_prefix_filtered(
                     &tx,
                     &prefix,
                     19,
@@ -811,14 +1030,120 @@ impl<B: KvBackend> MemoryStore<B> {
                     limit,
                     &mut seen,
                     &mut bucket_ids,
+                    &in_scope,
                 )?;
                 ids.extend(bucket_ids);
+
+                // Backward-compatible fallback for pre-upgrade GitObject disk keys written
+                // without `@repo` suffix when a repo-qualified bucket overflows 128 RAM peers.
+                if kind == RefTarget::KIND_GIT_OBJECT
+                    && let Some((legacy_base, _)) = canon.split_once('@')
+                {
+                    let mut legacy_prefix = Vec::with_capacity(2 + legacy_base.len() + 1);
+                    legacy_prefix.push(PREFIX_REF);
+                    legacy_prefix.push(kind);
+                    legacy_prefix.extend_from_slice(legacy_base.as_bytes());
+                    legacy_prefix.push(0x00);
+                    let mut legacy_ids = Vec::new();
+                    let matches_canon = |id: MemoryId| -> bool {
+                        in_scope(id)
+                            && self.hot_graph.node_meta(id).is_some_and(|m| {
+                                m.references
+                                    .iter()
+                                    .any(|r| r.canonical_index_key() == (kind, canon.clone()))
+                            })
+                    };
+                    collect_ulid_suffix_prefix_filtered(
+                        &tx,
+                        &legacy_prefix,
+                        19,
+                        "ref",
+                        limit,
+                        &mut seen,
+                        &mut legacy_ids,
+                        &matches_canon,
+                    )?;
+                    ids.extend(legacy_ids);
+                }
             }
         }
 
         ids.sort_by(|a, b| b.cmp(a));
         ids.truncate(limit);
         Ok(ids)
+    }
+
+    /// Scans memories anchored to a git branch (`branch:{name}` or repo-qualified `branch:{name}@*`),
+    /// preventing substring collisions (`main` vs `maintenance`) and filtering by `scope` before truncation.
+    pub fn scan_git_branch_scoped(
+        &self,
+        branch: &str,
+        limit: usize,
+        scope: Option<&ScopeFilter>,
+    ) -> Result<Vec<MemoryId>, StoreError> {
+        let norm = branch.trim().to_ascii_lowercase();
+        if limit == 0 || norm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let exact_key = format!("branch:{norm}");
+        let repo_prefix = format!("branch:{norm}@");
+
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for id in self.scan_by_reference_scoped(
+            Some(RefTarget::KIND_GIT_OBJECT),
+            &exact_key,
+            RefMatchMode::Exact,
+            limit,
+            scope,
+        )? {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+        for id in self.scan_by_reference_scoped(
+            Some(RefTarget::KIND_GIT_OBJECT),
+            &repo_prefix,
+            RefMatchMode::Prefix,
+            limit,
+            scope,
+        )? {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+        ids.sort_by(|a, b| b.cmp(a));
+        ids.truncate(limit);
+        Ok(ids)
+    }
+
+    /// Scans `0x06ns:` newest-first across all namespaces matched by a layered [`ScopeFilter`]
+    /// using bounded k-way merge (or `0x07date:` fallback above `MAX_SUB_NS_KWAY`).
+    pub fn scan_by_scope(
+        &self,
+        scope: &ScopeFilter,
+        date_from: Option<u64>,
+        date_to: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<MemoryId>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if date_from.is_some()
+            && date_to.is_some()
+            && date_from.unwrap_or(0) > date_to.unwrap_or(u64::MAX)
+        {
+            return Ok(Vec::new());
+        }
+        if scope.is_unscoped() {
+            return self.scan_by_date(date_from, date_to, limit);
+        }
+
+        let matching = self.hot_graph.matching_namespaces_for_scope(scope);
+        if matching.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.scan_namespace_set(&matching, Some(scope), date_from, date_to, limit)
     }
 
     /// Scans `0x06ns:` newest-first using bounded k-way merge across sub-namespaces (or `0x07date:` fallback).
@@ -840,8 +1165,8 @@ impl<B: KvBackend> MemoryStore<B> {
             return Ok(Vec::new());
         }
 
-        let tx = self.backend.begin_read()?;
         if !include_children {
+            let tx = self.backend.begin_read()?;
             let (start, end) = ns_date_bounds(ns, date_from, date_to);
             let mut iter = tx.range(&start, &end)?;
             iter.seek_last()?;
@@ -853,16 +1178,26 @@ impl<B: KvBackend> MemoryStore<B> {
             return Ok(results);
         }
 
-        let matching = self.hot_graph.matching_namespaces(ns);
-        if matching.is_empty() {
-            return Ok(Vec::new());
-        }
+        let scope = ScopeFilter::single(ns.clone(), true, false);
+        self.scan_by_scope(&scope, date_from, date_to, limit)
+    }
+
+    fn scan_namespace_set(
+        &self,
+        matching: &[Namespace],
+        scope: Option<&ScopeFilter>,
+        date_from: Option<u64>,
+        date_to: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<MemoryId>, StoreError> {
+        let tx = self.backend.begin_read()?;
 
         if matching.len() > MAX_SUB_NS_KWAY {
             let ns_hashes: HashSet<u64> = matching
                 .iter()
                 .map(|sub| xxh3_64(sub.as_str().as_bytes()))
                 .collect();
+            let ns_set: HashSet<&Namespace> = matching.iter().collect();
             let (start, end) = date_bounds(date_from, date_to);
             let mut iter = tx.range(&start, &end)?;
             iter.seek_last()?;
@@ -876,11 +1211,12 @@ impl<B: KvBackend> MemoryStore<B> {
                     let h = u64::from_be_bytes(h_bytes);
                     if ns_hashes.contains(&h) {
                         let id = decode_ulid_suffix(iter.key(), 25, "date")?;
-                        if self
-                            .hot_graph
-                            .node_meta(id)
-                            .is_some_and(|m| m.namespace.matches_prefix(ns))
-                        {
+                        if self.hot_graph.node_meta(id).is_some_and(|m| {
+                            scope.map_or_else(
+                                || ns_set.contains(&m.namespace),
+                                |s| s.matches(&m.namespace),
+                            )
+                        }) {
                             out.push(id);
                         }
                     }
@@ -914,7 +1250,7 @@ impl<B: KvBackend> MemoryStore<B> {
         let mut cursors: Vec<Box<dyn KvIterator + '_>> = Vec::with_capacity(matching.len());
         let mut heap = BinaryHeap::with_capacity(matching.len());
 
-        for sub_ns in &matching {
+        for sub_ns in matching {
             let (start, end) = ns_date_bounds(sub_ns, date_from, date_to);
             let mut iter = tx.range(&start, &end)?;
             iter.seek_last()?;
@@ -1012,31 +1348,39 @@ impl<B: KvBackend> MemoryStore<B> {
         date_to: Option<u64>,
         limit: usize,
     ) -> Result<Vec<(MemoryId, f32)>, StoreError> {
+        let scope = match namespace {
+            Some(ns) => ScopeFilter::single(ns.clone(), include_sub_ns, false),
+            None => ScopeFilter::unscoped(),
+        };
+        self.search_lexical_scoped(query, &scope, kinds, tags, date_from, date_to, limit)
+    }
+
+    /// Searches committed Tantivy segments PLUS `HotDeltaBuffer` filtered by a layered [`ScopeFilter`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_lexical_scoped(
+        &self,
+        query: &str,
+        scope: &ScopeFilter,
+        kinds: Option<&[MemoryKind]>,
+        tags: Option<&[String]>,
+        date_from: Option<u64>,
+        date_to: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<(MemoryId, f32)>, StoreError> {
         let mut merged: HashMap<MemoryId, f32> = HashMap::new();
-        for (id, score) in self.fts.search(
-            query,
-            namespace,
-            include_sub_ns,
-            kinds,
-            tags,
-            date_from,
-            date_to,
-            limit,
-        )? {
+        for (id, score) in self
+            .fts
+            .search_scoped(query, scope, kinds, tags, date_from, date_to, limit)?
+        {
             merged
                 .entry(id)
                 .and_modify(|s| *s = s.max(score))
                 .or_insert(score);
         }
-        for (id, score) in self.hot_delta.search(
-            query,
-            namespace,
-            include_sub_ns,
-            kinds,
-            tags,
-            date_from,
-            date_to,
-        ) {
+        for (id, score) in self
+            .hot_delta
+            .search_scoped(query, scope, kinds, tags, date_from, date_to)
+        {
             merged
                 .entry(id)
                 .and_modify(|s| *s = s.max(score))
@@ -1054,6 +1398,14 @@ impl<B: KvBackend> MemoryStore<B> {
     }
 
     #[must_use]
+    pub fn namespace_stats_with_rollups(
+        &self,
+        prefix: Option<&Namespace>,
+    ) -> (Vec<NamespaceInfo>, Vec<NamespaceInfo>) {
+        self.hot_graph.namespace_stats_with_rollups(prefix)
+    }
+
+    #[must_use]
     pub fn stats(&self) -> StoreStats {
         StoreStats {
             data_dir: self.config.data_dir.display().to_string(),
@@ -1061,15 +1413,24 @@ impl<B: KvBackend> MemoryStore<B> {
             total_edges: self.hot_graph.edge_count(),
             pending_fts_docs: self.hot_delta.pending_len(),
             namespaces: self.hot_graph.namespace_stats(None).len(),
+            scope_rules: self.hot_graph.active_scope_links(None, None).len(),
         }
     }
 
-    /// Scans all persisted memories and edges on a single snapshot to report leaked secrets,
+    /// Scans all persisted memories, edges, and scope rules on a single snapshot to report leaked secrets,
     /// structural payload violations, self-relations, and dangling edge endpoints.
     pub fn scrub(&self) -> Result<ScrubReport, StoreError> {
+        self.scrub_scoped(None)
+    }
+
+    /// Runs [`Self::scrub`] optionally restricted to records matching `namespace` prefix.
+    /// When scoped, the full memory ID set is still collected first so valid cross-namespace edges
+    /// are not falsely flagged as dangling.
+    pub fn scrub_scoped(&self, namespace: Option<&Namespace>) -> Result<ScrubReport, StoreError> {
         let tx = self.backend.begin_read()?;
         let mut report = ScrubReport::default();
         let mut seen_items = HashSet::new();
+        let mut scoped_items = HashSet::new();
 
         {
             let mut iter = tx.range(&[PREFIX_MEM], &[PREFIX_MEM + 1])?;
@@ -1077,19 +1438,23 @@ impl<B: KvBackend> MemoryStore<B> {
             while iter.valid() {
                 let raw = iter.value_ref()?;
                 let item = decode_item(&raw)?;
-                report.scanned_items += 1;
                 seen_items.insert(item.id);
-                let mut rules: Vec<String> =
-                    scrub_item(&item).into_iter().map(str::to_owned).collect();
-                if let Err(err) = validate_item_structure(&item) {
-                    rules.push(format!("invalid_payload:{err}"));
-                }
-                if !rules.is_empty() {
-                    report.findings.push(ScrubFinding {
-                        record_type: "memory".to_owned(),
-                        id: item.id,
-                        rules,
-                    });
+                let in_scope = namespace.is_none_or(|p| item.namespace.matches_prefix(p));
+                if in_scope {
+                    scoped_items.insert(item.id);
+                    report.scanned_items += 1;
+                    let mut rules: Vec<String> =
+                        scrub_item(&item).into_iter().map(str::to_owned).collect();
+                    if let Err(err) = validate_item_structure(&item) {
+                        rules.push(format!("invalid_payload:{err}"));
+                    }
+                    if !rules.is_empty() {
+                        report.findings.push(ScrubFinding {
+                            record_type: "memory".to_owned(),
+                            id: item.id,
+                            rules,
+                        });
+                    }
                 }
                 iter.next()?;
             }
@@ -1100,29 +1465,60 @@ impl<B: KvBackend> MemoryStore<B> {
             while iter.valid() {
                 let raw = iter.value_ref()?;
                 let edge = decode_edge(&raw)?;
-                report.scanned_edges += 1;
-                let mut rules: Vec<String> =
-                    scrub_edge(&edge).into_iter().map(str::to_owned).collect();
-                if edge.from == edge.to {
-                    rules.push("self_relation".to_owned());
+                let in_scope = namespace.is_none()
+                    || scoped_items.contains(&edge.from)
+                    || scoped_items.contains(&edge.to);
+                if in_scope {
+                    report.scanned_edges += 1;
+                    let mut rules: Vec<String> =
+                        scrub_edge(&edge).into_iter().map(str::to_owned).collect();
+                    if edge.from == edge.to {
+                        rules.push("self_relation".to_owned());
+                    }
+                    if let Err(err) = validate_edge_structure(&edge)
+                        && !matches!(err, CoreError::SelfRelation(_))
+                    {
+                        rules.push(format!("invalid_payload:{err}"));
+                    }
+                    if !seen_items.contains(&edge.from) {
+                        rules.push("dangling_from".to_owned());
+                    }
+                    if !seen_items.contains(&edge.to) {
+                        rules.push("dangling_to".to_owned());
+                    }
+                    if !rules.is_empty() {
+                        report.findings.push(ScrubFinding {
+                            record_type: "edge".to_owned(),
+                            id: edge.id,
+                            rules,
+                        });
+                    }
                 }
-                if let Err(err) = validate_edge_structure(&edge)
-                    && !matches!(err, CoreError::SelfRelation(_))
-                {
-                    rules.push(format!("invalid_payload:{err}"));
-                }
-                if !seen_items.contains(&edge.from) {
-                    rules.push("dangling_from".to_owned());
-                }
-                if !seen_items.contains(&edge.to) {
-                    rules.push("dangling_to".to_owned());
-                }
-                if !rules.is_empty() {
-                    report.findings.push(ScrubFinding {
-                        record_type: "edge".to_owned(),
-                        id: edge.id,
-                        rules,
-                    });
+                iter.next()?;
+            }
+        }
+        {
+            let mut iter = tx.range(&[PREFIX_SCOPE_RULE], &[PREFIX_SCOPE_RULE + 1])?;
+            iter.seek_first()?;
+            while iter.valid() {
+                let raw = iter.value_ref()?;
+                let rule = decode_scope_rule(&raw)?;
+                if namespace.is_none_or(|p| rule.child.matches_prefix(p)) {
+                    report.scanned_scope_rules += 1;
+                    let mut rules: Vec<String> = scrub_scope_rule(&rule)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    if let Err(err) = validate_scope_rule_structure(&rule) {
+                        rules.push(format!("invalid_payload:{err}"));
+                    }
+                    if !rules.is_empty() {
+                        report.findings.push(ScrubFinding {
+                            record_type: "scope_rule".to_owned(),
+                            id: rule.id,
+                            rules,
+                        });
+                    }
                 }
                 iter.next()?;
             }
@@ -1184,6 +1580,16 @@ impl<B: KvBackend> MemoryStore<B> {
     }
 
     pub fn export_jsonl(&self, path: &Path) -> Result<usize, StoreError> {
+        self.export_jsonl_scoped(path, None)
+    }
+
+    /// Exports immutable memories, edges, and scope rules to JSONL, optionally restricted
+    /// to records matching `namespace` prefix (edges are exported only when both endpoints are exported).
+    pub fn export_jsonl_scoped(
+        &self,
+        path: &Path,
+        namespace: Option<&Namespace>,
+    ) -> Result<usize, StoreError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1191,14 +1597,20 @@ impl<B: KvBackend> MemoryStore<B> {
         let mut writer = BufWriter::new(file);
         let tx = self.backend.begin_read()?;
         let mut count = 0_usize;
+        let mut exported_ids: Option<HashSet<MemoryId>> = namespace.map(|_| HashSet::new());
 
         let mut mem_iter = tx.range(&[PREFIX_MEM], &[PREFIX_MEM + 1])?;
         mem_iter.seek_first()?;
         while mem_iter.valid() {
             let item = decode_item(&mem_iter.value_ref()?)?;
-            serde_json::to_writer(&mut writer, &JsonlRecord::Memory(item))?;
-            writer.write_all(b"\n")?;
-            count += 1;
+            if namespace.is_none_or(|p| item.namespace.matches_prefix(p)) {
+                if let Some(ref mut set) = exported_ids {
+                    set.insert(item.id);
+                }
+                serde_json::to_writer(&mut writer, &JsonlRecord::Memory(item))?;
+                writer.write_all(b"\n")?;
+                count += 1;
+            }
             mem_iter.next()?;
         }
 
@@ -1206,10 +1618,27 @@ impl<B: KvBackend> MemoryStore<B> {
         edge_iter.seek_first()?;
         while edge_iter.valid() {
             let edge = decode_edge(&edge_iter.value_ref()?)?;
-            serde_json::to_writer(&mut writer, &JsonlRecord::Edge(edge))?;
-            writer.write_all(b"\n")?;
-            count += 1;
+            let include_edge = exported_ids
+                .as_ref()
+                .is_none_or(|set| set.contains(&edge.from) && set.contains(&edge.to));
+            if include_edge {
+                serde_json::to_writer(&mut writer, &JsonlRecord::Edge(edge))?;
+                writer.write_all(b"\n")?;
+                count += 1;
+            }
             edge_iter.next()?;
+        }
+
+        let mut scope_iter = tx.range(&[PREFIX_SCOPE_RULE], &[PREFIX_SCOPE_RULE + 1])?;
+        scope_iter.seek_first()?;
+        while scope_iter.valid() {
+            let rule = decode_scope_rule(&scope_iter.value_ref()?)?;
+            if namespace.is_none_or(|p| rule.child.matches_prefix(p)) {
+                serde_json::to_writer(&mut writer, &JsonlRecord::ScopeRule(rule))?;
+                writer.write_all(b"\n")?;
+                count += 1;
+            }
+            scope_iter.next()?;
         }
 
         writer.flush()?;
@@ -1220,8 +1649,11 @@ impl<B: KvBackend> MemoryStore<B> {
     /// before committing validated batched transactions into KV & FTS.
     pub async fn import_jsonl(&self, path: &Path) -> Result<(usize, usize), StoreError> {
         let import_path = path.to_path_buf();
-        let (parsed_memories, parsed_edges) =
-            tokio::task::spawn_blocking(move || parse_and_validate_jsonl(&import_path)).await??;
+        let ParsedJsonlSnapshot {
+            memories: parsed_memories,
+            edges: parsed_edges,
+            scope_rules: parsed_scope_rules,
+        } = tokio::task::spawn_blocking(move || parse_and_validate_jsonl(&import_path)).await??;
 
         let mut imported_mem = 0_usize;
         let mut mem_batch = Vec::with_capacity(IMPORT_BATCH_SIZE);
@@ -1268,8 +1700,35 @@ impl<B: KvBackend> MemoryStore<B> {
             );
         }
 
+        let mut rule_batch = Vec::new();
+        for rule in parsed_scope_rules {
+            if self.hot_graph.contains_scope_rule(rule.id) {
+                continue;
+            }
+            rule_batch.push(rule);
+            if rule_batch.len() >= IMPORT_BATCH_SIZE {
+                let batch = std::mem::take(&mut rule_batch);
+                self.commit_import_scope_rules(batch).await?;
+            }
+        }
+        if !rule_batch.is_empty() {
+            self.commit_import_scope_rules(rule_batch).await?;
+        }
+
         self.fts.flush().await?;
         Ok((imported_mem, imported_edges))
+    }
+
+    async fn commit_import_scope_rules(&self, batch: Vec<ScopeRule>) -> Result<(), StoreError> {
+        let mut tx = self.begin_write_tx()?;
+        for rule in &batch {
+            write_scope_rule_to_tx(&mut tx, rule)?;
+        }
+        tx.commit().await?;
+        for rule in batch {
+            let _ = self.hot_graph.insert_scope_rule(rule);
+        }
+        Ok(())
     }
 
     async fn commit_import_items(&self, batch: Vec<MemoryItem>) -> Result<usize, StoreError> {
@@ -1318,15 +1777,15 @@ impl<B: KvBackend> MemoryStore<B> {
     }
 }
 
-fn parse_and_validate_jsonl(
-    path: &Path,
-) -> Result<(Vec<MemoryItem>, Vec<EdgeAssertion>), StoreError> {
+fn parse_and_validate_jsonl(path: &Path) -> Result<ParsedJsonlSnapshot, StoreError> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut memories = Vec::new();
     let mut edges = Vec::new();
+    let mut scope_rules = Vec::new();
     let mut seen_mem_ids = HashSet::new();
     let mut seen_edge_ids = HashSet::new();
+    let mut seen_rule_ids = HashSet::new();
 
     for (idx, line) in reader.lines().enumerate() {
         let line_no = idx + 1;
@@ -1359,9 +1818,22 @@ fn parse_and_validate_jsonl(
                     edges.push(edge);
                 }
             }
+            JsonlRecord::ScopeRule(rule) => {
+                validate_scope_rule_record(&rule).map_err(|e| StoreError::InvalidImportLine {
+                    line: line_no,
+                    message: e.to_string(),
+                })?;
+                if seen_rule_ids.insert(rule.id) {
+                    scope_rules.push(rule);
+                }
+            }
         }
     }
-    Ok((memories, edges))
+    Ok(ParsedJsonlSnapshot {
+        memories,
+        edges,
+        scope_rules,
+    })
 }
 
 fn decode_ns_key_ts_id(key: &[u8]) -> Result<Option<(u64, MemoryId)>, StoreError> {
@@ -1386,6 +1858,29 @@ fn collect_ulid_suffix_prefix<R: KvReadTx>(
     seen: &mut HashSet<MemoryId>,
     out: &mut Vec<MemoryId>,
 ) -> Result<(), StoreError> {
+    collect_ulid_suffix_prefix_filtered(
+        tx,
+        prefix,
+        min_len,
+        label,
+        target_total,
+        seen,
+        out,
+        &|_| true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_ulid_suffix_prefix_filtered<R: KvReadTx, F: Fn(MemoryId) -> bool>(
+    tx: &R,
+    prefix: &[u8],
+    min_len: usize,
+    label: &'static str,
+    target_total: usize,
+    seen: &mut HashSet<MemoryId>,
+    out: &mut Vec<MemoryId>,
+    predicate: &F,
+) -> Result<(), StoreError> {
     if out.len() >= target_total {
         return Ok(());
     }
@@ -1397,7 +1892,7 @@ fn collect_ulid_suffix_prefix<R: KvReadTx>(
     iter.seek_last()?;
     while iter.valid() && out.len() < target_total {
         let id = decode_ulid_suffix(iter.key(), min_len, label)?;
-        if seen.insert(id) {
+        if predicate(id) && seen.insert(id) {
             out.push(id);
         }
         iter.prev()?;
@@ -1437,5 +1932,11 @@ fn write_edge_to_tx<W: KvWriteTx>(tx: &mut W, edge: &EdgeAssertion) -> Result<()
         &edge_in_key(edge.to, edge.kind, edge.id),
         &edge.from.to_bytes(),
     )?;
+    Ok(())
+}
+
+fn write_scope_rule_to_tx<W: KvWriteTx>(tx: &mut W, rule: &ScopeRule) -> Result<(), StoreError> {
+    let bytes = encode_scope_rule(rule)?;
+    tx.set(&scope_rule_key(rule.id), &bytes)?;
     Ok(())
 }

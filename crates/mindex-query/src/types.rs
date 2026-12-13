@@ -45,6 +45,10 @@ pub struct MemoryQuery {
     pub seed_id: Option<MemoryId>,
     pub namespace: Option<Namespace>,
     pub include_sub_namespaces: bool,
+    pub include_ancestors: bool,
+    pub fallback_namespaces: Vec<Namespace>,
+    pub use_scope_rules: bool,
+    pub allow_cross_scope_activation: bool,
     pub reference: Option<RefQuery>,
     pub date_from_ms: Option<u64>,
     pub date_to_ms: Option<u64>,
@@ -67,6 +71,10 @@ impl Default for MemoryQuery {
             seed_id: None,
             namespace: None,
             include_sub_namespaces: true,
+            include_ancestors: false,
+            fallback_namespaces: Vec::new(),
+            use_scope_rules: true,
+            allow_cross_scope_activation: false,
             reference: None,
             date_from_ms: None,
             date_to_ms: None,
@@ -114,6 +122,8 @@ pub struct MemoryDetail {
     pub item: MemoryItem,
     pub effective_state: EffectiveState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_qualifiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<EdgeAssertion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_chain: Vec<MemoryId>,
@@ -122,14 +132,33 @@ pub struct MemoryDetail {
 }
 
 /// Parameters for `memory_context` session priming.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ContextRequest {
     pub namespace: Option<Namespace>,
+    pub include_ancestors: bool,
+    pub fallback_namespaces: Vec<Namespace>,
+    pub use_scope_rules: bool,
     pub session_id: Option<String>,
     pub git_branch: Option<String>,
     pub active_files: Vec<String>,
     pub task_hint: Option<String>,
     pub max_tokens: usize,
+}
+
+impl Default for ContextRequest {
+    fn default() -> Self {
+        Self {
+            namespace: None,
+            include_ancestors: true,
+            fallback_namespaces: Vec::new(),
+            use_scope_rules: true,
+            session_id: None,
+            git_branch: None,
+            active_files: Vec::new(),
+            task_hint: None,
+            max_tokens: 0,
+        }
+    }
 }
 
 /// Parses RFC-3339 timestamps, `YYYY-MM-DD`, epoch millis, or relative offsets (`-7d`, `-24h`, `-30m`).

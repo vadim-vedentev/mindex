@@ -1475,3 +1475,293 @@ async fn remember_batch_respects_intra_inactive_and_mock_kv_backend_seam()
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scope_rules_prefix_override_cycles_rollups_advisory_warnings_and_scoped_ops()
+-> Result<(), Box<dyn Error>> {
+    use mindex_core::{ScopeFilter, ScopeRuleAction};
+    use mindex_store::RefMatchMode;
+
+    let dir = TempDir::new()?;
+    let store = MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?;
+
+    // 1. Append-only scope rules with prefix inheritance and specific Uninherit override.
+    store
+        .set_scope_rule(
+            Namespace::parse("repo")?,
+            Namespace::parse("user/preferences")?,
+            ScopeRuleAction::Inherit,
+            Some("s-init".to_owned()),
+            Some("All repos inherit user preferences".to_owned()),
+        )
+        .await?;
+    store
+        .set_scope_rule(
+            Namespace::parse("repo/mindex")?,
+            Namespace::parse("lang/rust")?,
+            ScopeRuleAction::Inherit,
+            None,
+            None,
+        )
+        .await?;
+    store
+        .set_scope_rule(
+            Namespace::parse("repo/isolated")?,
+            Namespace::parse("user/preferences")?,
+            ScopeRuleAction::Uninherit,
+            None,
+            Some("Isolated repo opts out of user defaults".to_owned()),
+        )
+        .await?;
+
+    let mindex_inherited =
+        store.resolve_inherited_scopes(&Namespace::parse("repo/mindex/storage")?, None);
+    let mindex_names: Vec<String> = mindex_inherited
+        .iter()
+        .map(|(ns, _)| ns.as_str().to_owned())
+        .collect();
+    assert_eq!(mindex_names, vec!["lang/rust", "user/preferences"]);
+
+    let isolated_inherited =
+        store.resolve_inherited_scopes(&Namespace::parse("repo/isolated/sub")?, None);
+    assert!(
+        isolated_inherited.is_empty(),
+        "specific Uninherit on repo/isolated must suppress repo -> user/preferences"
+    );
+
+    // 2. Cycle detection catches direct, transitive, and prefix-induced cycles.
+    let cycle_prefix = store
+        .set_scope_rule(
+            Namespace::parse("user/preferences")?,
+            Namespace::parse("repo/mindex")?,
+            ScopeRuleAction::Inherit,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        cycle_prefix,
+        Err(StoreError::Core(mindex_core::CoreError::InvalidScopeRule(
+            _
+        )))
+    ));
+    let cycle_child = store
+        .set_scope_rule(
+            Namespace::parse("repo")?,
+            Namespace::parse("repo/mindex")?,
+            ScopeRuleAction::Inherit,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        cycle_child,
+        Err(StoreError::Core(mindex_core::CoreError::InvalidScopeRule(
+            _
+        )))
+    ));
+
+    // 3. Advisory warnings: non-canonical root + inherited exact duplicate (still persists!).
+    let user_pref = store
+        .remember(MemoryDraft {
+            summary: Some("Always run clippy with -D warnings".to_owned()),
+            body: Some("Workspace lint discipline".to_owned()),
+            namespace: "user/preferences".to_owned(),
+            kind: MemoryKind::Procedure,
+            tags: vec!["rust".to_owned()],
+            references: vec![],
+            source: CaptureSource {
+                agent: None,
+                session_id: None,
+                mode: CaptureMode::Auto,
+            },
+            relations: vec![],
+        })
+        .await?;
+    assert!(user_pref.advisory_warnings.is_empty());
+
+    let dup_in_repo = store
+        .remember(MemoryDraft {
+            summary: Some("Always run clippy with -D warnings".to_owned()),
+            body: Some("Workspace lint discipline".to_owned()),
+            namespace: "repo/mindex/storage".to_owned(),
+            kind: MemoryKind::Procedure,
+            tags: vec!["rust".to_owned()],
+            references: vec![RefTarget::GitObject {
+                repo: Some("mindex".to_owned()),
+                kind: GitObjKind::Branch,
+                oid: "main".to_owned(),
+                path: None,
+            }],
+            source: CaptureSource {
+                agent: None,
+                session_id: None,
+                mode: CaptureMode::Auto,
+            },
+            relations: vec![],
+        })
+        .await?;
+    assert!(
+        dup_in_repo.deduplicated_of.is_none(),
+        "Auto dedup must stay exact-namespace and still persist"
+    );
+    assert!(
+        dup_in_repo
+            .advisory_warnings
+            .iter()
+            .any(|w| w.contains("ancestor/inherited scope 'user/preferences'")),
+        "expected inherited exact-dup warning, got {:?}",
+        dup_in_repo.advisory_warnings
+    );
+
+    let non_canon = store
+        .remember(MemoryDraft {
+            summary: Some("Legacy project namespace item".to_owned()),
+            body: None,
+            namespace: "project/legacy".to_owned(),
+            kind: MemoryKind::Fact,
+            tags: vec![],
+            references: vec![],
+            source: CaptureSource::default(),
+            relations: vec![],
+        })
+        .await?;
+    assert!(
+        non_canon
+            .advisory_warnings
+            .iter()
+            .any(|w| w.contains("non-canonical namespace root 'project'")),
+        "expected non-canonical root warning, got {:?}",
+        non_canon.advisory_warnings
+    );
+
+    // 4. Tree rollups in namespace_stats_with_rollups.
+    let _query_item = store
+        .remember(MemoryDraft {
+            summary: Some("Query crate note".to_owned()),
+            body: None,
+            namespace: "repo/mindex/query".to_owned(),
+            kind: MemoryKind::Fact,
+            tags: vec![],
+            references: vec![RefTarget::FileSpan {
+                path: "Cargo.toml".to_owned(),
+                line_start: None,
+                line_end: None,
+            }],
+            source: CaptureSource {
+                agent: None,
+                session_id: None,
+                mode: CaptureMode::Explicit,
+            },
+            relations: vec![],
+        })
+        .await?;
+
+    let (concrete, rollups) =
+        store.namespace_stats_with_rollups(Some(&Namespace::parse("repo/mindex")?));
+    assert_eq!(concrete.len(), 2);
+    let mindex_rollup = rollups
+        .iter()
+        .find(|r| r.namespace == "repo/mindex")
+        .ok_or("missing virtual repo/mindex rollup")?;
+    assert!(mindex_rollup.is_virtual);
+    assert_eq!(mindex_rollup.direct_items, 0);
+    assert_eq!(mindex_rollup.total_items, 2);
+    assert_eq!(
+        mindex_rollup.inherits,
+        vec!["lang/rust".to_owned(), "user/preferences".to_owned()]
+    );
+
+    // 5. Scoped ref & git branch scans are not starved by 15 items in another repo.
+    for i in 0..15 {
+        store
+            .remember(MemoryDraft {
+                summary: Some(format!("Other repo branch/file note #{i}")),
+                body: None,
+                namespace: "repo/other".to_owned(),
+                kind: MemoryKind::Observation,
+                tags: vec![],
+                references: vec![
+                    RefTarget::GitObject {
+                        repo: Some("other".to_owned()),
+                        kind: GitObjKind::Branch,
+                        oid: "main".to_owned(),
+                        path: None,
+                    },
+                    RefTarget::FileSpan {
+                        path: "Cargo.toml".to_owned(),
+                        line_start: None,
+                        line_end: None,
+                    },
+                ],
+                source: CaptureSource {
+                    agent: None,
+                    session_id: None,
+                    mode: CaptureMode::Explicit,
+                },
+                relations: vec![],
+            })
+            .await?;
+    }
+    let mindex_scope = ScopeFilter::single(Namespace::parse("repo/mindex")?, true, false);
+    let branch_hits = store.scan_git_branch_scoped("main", 5, Some(&mindex_scope))?;
+    assert_eq!(branch_hits, vec![dup_in_repo.item.id]);
+    let file_hits = store.scan_by_reference_scoped(
+        Some(RefTarget::KIND_FILE_SPAN),
+        "Cargo.toml",
+        RefMatchMode::Exact,
+        5,
+        Some(&mindex_scope),
+    )?;
+    assert_eq!(file_hits, vec![_query_item.item.id]);
+
+    // 6. Scoped scrub & scoped export/import preserve 0x0B scope rules without dangling edge errors.
+    let cross_edge = store
+        .link(
+            dup_in_repo.item.id,
+            user_pref.item.id,
+            EdgeKind::Refines,
+            None,
+            None,
+        )
+        .await?;
+    assert_eq!(cross_edge.0.from, dup_in_repo.item.id);
+    let scoped_scrub = store.scrub_scoped(Some(&Namespace::parse("repo/mindex")?))?;
+    assert!(
+        scoped_scrub.findings.is_empty(),
+        "valid cross-namespace edge must not be flagged as dangling: {:?}",
+        scoped_scrub.findings
+    );
+    assert_eq!(scoped_scrub.scanned_items, 2);
+    assert_eq!(scoped_scrub.scanned_scope_rules, 1);
+
+    let snap_path = dir.path().join("mindex_scoped.jsonl");
+    let exported =
+        store.export_jsonl_scoped(&snap_path, Some(&Namespace::parse("repo/mindex")?))?;
+    assert_eq!(
+        exported, 3,
+        "2 memories + 1 scope_rule (cross-ns edge omitted)"
+    );
+
+    // Reopen original store to verify 0x0B hydration + import scoped snapshot into fresh store.
+    store.close().await?;
+    let reopened = MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?;
+    assert_eq!(reopened.active_scope_links(None, None).len(), 2);
+    reopened.close().await?;
+
+    let dir2 = TempDir::new()?;
+    let imported_store = MemoryStore::open(StoreConfig::new(dir2.path().to_path_buf())).await?;
+    let (imp_mems, imp_edges) = imported_store.import_jsonl(&snap_path).await?;
+    assert_eq!(imp_mems, 2);
+    assert_eq!(imp_edges, 0);
+    assert_eq!(
+        imported_store
+            .resolve_inherited_scopes(&Namespace::parse("repo/mindex/storage")?, None)
+            .into_iter()
+            .map(|(ns, _)| ns.as_str().to_owned())
+            .collect::<Vec<_>>(),
+        vec!["lang/rust"]
+    );
+    imported_store.close().await?;
+    Ok(())
+}

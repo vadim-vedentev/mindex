@@ -15,6 +15,12 @@ pub fn prompt_definitions() -> Vec<Prompt> {
                     .with_title("Domain Namespace")
                     .with_description("Target workspace/repo namespace (e.g. 'repo/mindex').")
                     .with_required(false),
+                PromptArgument::new("fallback_namespaces")
+                    .with_title("Fallback Namespaces")
+                    .with_description(
+                        "Optional comma-separated secondary scopes (defaults to 'user/preferences' when namespace is not under 'user').",
+                    )
+                    .with_required(false),
                 PromptArgument::new("session_id")
                     .with_title("Session ID")
                     .with_description("Current agent session identifier.")
@@ -73,10 +79,35 @@ pub fn get_prompt_by_name(
             let ns = arg_str(arguments, "namespace").unwrap_or_else(|| "default".to_owned());
             let sid = arg_str(arguments, "session_id").unwrap_or_else(|| "current".to_owned());
             let hint = arg_str(arguments, "task_hint").unwrap_or_else(|| "general work".to_owned());
+            let fallbacks: Vec<String> = match arg_str(arguments, "fallback_namespaces") {
+                Some(raw) => raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                None if !ns.eq_ignore_ascii_case("user")
+                    && !ns.to_ascii_lowercase().starts_with("user/") =>
+                {
+                    vec!["user/preferences".to_owned()]
+                }
+                None => Vec::new(),
+            };
+            let fallback_clause = if fallbacks.is_empty() {
+                String::new()
+            } else {
+                let quoted = fallbacks
+                    .iter()
+                    .map(|f| format!("\"{f}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(", fallback_namespaces=[{quoted}]")
+            };
             let text = format!(
                 "Before starting work, call `memory_context` with namespace=\"{ns}\", \
+                 include_ancestors=true, use_scope_rules=true{fallback_clause}, \
                  session_id=\"{sid}\", task_hint=\"{hint}\", and max_tokens=1800. \
-                 Prioritize active pitfalls, verified decisions, and open tasks; \
+                 Prioritize active pitfalls, verified decisions, scope_qualifiers, and open tasks; \
                  use `memory_get` only on IDs whose full body or lineage is needed."
             );
             Ok(

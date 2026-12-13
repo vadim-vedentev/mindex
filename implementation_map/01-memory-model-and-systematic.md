@@ -12,7 +12,7 @@ Canonical specification for the `mindex-core` domain model.
   - Under the optional `schemars` feature, domain enums (`MemoryKind`, `EdgeKind`, `GitObjKind`, `CaptureMode`, `RefTarget`) derive `JsonSchema` directly and `MemoryId` exposes a `type: string` schema with ULID format description (no JSON Schema regex `pattern` constraint) for zero-duplication MCP schema generation.
 - **Timestamp (`created_at`)**: UTC epoch milliseconds (`u64`) embedded directly in the ULID (`edge.created_at_ms = edge.id.timestamp_ms()` for edges).
 - **Readonly Invariant & Pre/Post Validation**: Once committed, a `MemoryItem` or `EdgeAssertion` is **strictly immutable**. Updates, corrections, completions, and invalidations append new timestamped records rather than mutating existing ones. `validate_item_structure` validates canonical namespace, non-empty content, and size/tag/reference/metadata bounds (`MAX_SESSION_ID_BYTES = 128`, `MAX_AGENT_BYTES = 128`, rejecting NUL bytes inside `RefTarget` fields; reused by both ingress validation and `scrub()`); `validate_item_record` / `validate_edge_record` add `MAX_RATIONALE_BYTES = 2048` and single-pass `RegexSet` secret checks for persistence/import integrity; and `scrub_item` / `scrub_edge` audit secret leaks (`pem_private_key`, `sk_api_key`, `stripe_key`, `github_pat`, `github_fine_pat`, `gitlab_pat`, `aws_access_key`, `slack_token`, `bearer_jwt` across `summary`, `body`, `tags`, `source.session_id`, `source.agent`, edge `rationale`/`session_id`, and `RefTarget::visit_text_fields`).
-- **Allocation-Free Integrity Hashes & Tokenization**: `compute_content_hash` (XXH3-64) and `compute_simhash_parts` (64-bit token SimHash using an allocation-free stack-buffered ASCII alphanumeric/underscore tokenizer, falling back to `Xxh3` when no tokens match) avoid concatenated temporary allocations; `tokenize_code_ident` is shared across `HotDeltaBuffer`, Tantivy indexing, and `mindex-query` reference-overflow fallback, while `BOOST_*` constants (`BOOST_SUMMARY`, `BOOST_TAGS`, `BOOST_REFS`, `BOOST_BODY`) are shared across `HotDeltaBuffer`, Tantivy indexing, and `mindex-query` fallback scoring.
+- **Allocation-Free Integrity Hashes & Tokenization**: `compute_content_hash` (XXH3-64 over namespace + kind + summary + body), `compute_scope_free_content_hash` (XXH3-64 over kind + summary + body for fast advisory ancestor/inherited duplicate checks), and `compute_simhash_parts` (64-bit token SimHash using an allocation-free stack-buffered ASCII alphanumeric/underscore tokenizer, falling back to `Xxh3` when no tokens match) avoid concatenated temporary allocations; `tokenize_code_ident` is shared across `HotDeltaBuffer`, Tantivy indexing, and `mindex-query` reference-overflow fallback, while `BOOST_*` constants (`BOOST_SUMMARY`, `BOOST_TAGS`, `BOOST_REFS`, `BOOST_BODY`) are shared across `HotDeltaBuffer`, Tantivy indexing, and `mindex-query` fallback scoring.
 
 ---
 
@@ -53,7 +53,12 @@ pub struct MemoryItem {
 | `rationale` / `session_id` / `agent` | concise | `2,048 B` / `128 B` / `128 B` | Reject oversized metadata or embedded secrets |
 
 ### Compact Projection (`MemoryCard`)
-Queries return `MemoryCard` by default (`id`, `created_at_ms`, `namespace`, `kind`, `effective_state`, `summary`, `tags`, `ref_count`, plus optional `body`, `references`, and 1-hop `edges: Vec<EdgeAssertion>` when `detail = Full`), keeping `Cards` projection compact and RAM-served while reserving full `body` and relation payloads for `DetailLevel::Full`, `Hybrid` top-3, or `memory_get`.
+Queries return `MemoryCard` by default (`id`, `created_at_ms`, `namespace`, `kind`, `effective_state`, `summary`, `tags`, `ref_count`, plus `scope_qualifiers: Vec<String>` populated from live incoming `EdgeKind::Scopes` assertions and optional `body`, `references`, and 1-hop `edges: Vec<EdgeAssertion>` when `detail = Full`), keeping `Cards` projection compact and RAM-served while reserving full `body` and relation payloads for `DetailLevel::Full`, `Hybrid` top-3, or `memory_get`.
+
+### Hierarchical Scopes, Canonical Roots & Append-Only `ScopeRule`
+- **`Namespace` Hierarchy Helpers:** `Namespace` exposes `ancestors()` (strict parent path chain nearest-first), `root_segment()`, `depth()`, `matches_prefix()`, `matches_lineage(query, include_children, include_ancestors)`, and `is_canonical_root()` against `Namespace::CANONICAL_ROOTS = ["repo", "user", "host", "lang", "org", "session", "test", "default"]` (used for advisory capture warnings without rejecting non-canonical namespaces).
+- **`ScopeFilter` / `ScopeLayer`:** Ordered specificity-weighted scope matcher (`namespace`, `include_children`, `include_ancestors`, `weight`) shared across `mindex-core`, `mindex-store`, and `mindex-query`. Exact/child hits carry full layer weight; upward ancestors decay by `0.85^delta` (floored at `0.55`).
+- **Append-Only `ScopeRule`:** Immutable timestamped assertion `{ id: MemoryId, created_at_ms: u64, child: Namespace, parent: Namespace, action: ScopeRuleAction (Inherit | Uninherit), session_id?, rationale? }`. Validated by `build_scope_rule` / `validate_scope_rule_record` (rejects `child == parent`, oversized metadata, and secrets). Effective inheritance folds deterministically by latest `(created_at_ms, id)` per `(child, parent)` at `as_of_ms`; child namespaces inherit rules defined on their path prefixes unless a more specific `Uninherit` overrides them.
 
 ---
 
@@ -87,7 +92,7 @@ pub enum RefTarget {
 }
 ```
 
-Normalization rules guarantee `FileSpan("src/./store.rs")` and `FileSpan("src/store.rs")` map to the same canonical lookup key, and git OID / reference lookups match canonically or by case-insensitive substring containment (no minimum hex-prefix length enforced).
+Normalization rules guarantee `FileSpan("src/./store.rs")` and `FileSpan("src/store.rs")` map to the same canonical lookup key. `GitObject::canonical_index_key()` encodes `{kind}:{oid}@{repo}` when `repo` is present and `{kind}:{oid}` when `repo` is `None`, preventing cross-repository collisions on shared branch names (`branch:main@repo_a` vs `branch:main@repo_b`) while preserving prefix matching on `{kind}:{oid}` and backward compatibility with legacy unqualified keys.
 
 ---
 
@@ -109,7 +114,7 @@ An `EdgeAssertion` can be embedded at creation time on a new `MemoryItem` OR cre
 | **Lifecycle** | `SplitsFrom` | *(new)* | `from` extracts an atomic sub-claim from an oversized `to` memory |
 | **Epistemic** | `Corroborates` | `prove` | Independent verification (test pass, commit, observation) confirms `to`; increments confidence |
 | **Epistemic** | `Contradicts` | *(new)* | Evidence conflicts with `to`; marks `to` as `Contested` unless resolved/retracted |
-| **Epistemic** | `Scopes` | *(new)* | Narrows applicability conditions of `to` (e.g., OS, version, environment) |
+| **Epistemic** | `Scopes` | *(new)* | Narrows applicability conditions of `to` (e.g., OS, version, environment); surfaced automatically in `MemoryCard.scope_qualifiers` and `MemoryDetail.scope_qualifiers` from live incoming `Scopes` assertions (`rationale` or source `summary`, respecting `as_of`) |
 | **Associative** | `DependsOn` | *(new)* | Prerequisite architectural or operational dependency |
 | **Associative** | `CausedBy` / `LeadsTo` | *(new)* | Directed causal chain (root cause <-> symptom <-> fix) |
 | **Associative** | `RelatesTo` | *(new)* | General semantic/contextual link for spreading activation |

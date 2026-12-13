@@ -40,7 +40,7 @@ mindex/
     ├── mindex-core/            # Domain types, ULID, EdgeKind, EffectiveState fold, secret/size guards
     ├── mindex-store/           # SurrealKV + Tantivy + Hot RAM Delta/Adjacency Cache + Export/Import/Scrub
     ├── mindex-query/           # Hybrid planner, BM25 + spreading activation + token-budget packer
-    └── mindex-mcp/             # Binary CLI (`stdio`, `serve`, `inspect`, `export`, `import`, `rebuild-fts`), UDS broker, `rmcp 3.10+` ServerHandler
+    └── mindex-mcp/             # Binary CLI (`stdio`, `serve`, `inspect`, `export`, `import`, `rebuild-fts`, `scope`), UDS broker, `rmcp 3.10+` ServerHandler
 ```
 
 ---

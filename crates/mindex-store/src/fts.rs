@@ -3,7 +3,7 @@ use crate::error::StoreError;
 use crate::hot_cache::HotDeltaBuffer;
 use mindex_core::{
     BOOST_BODY, BOOST_REFS, BOOST_SUMMARY, BOOST_TAGS, MemoryId, MemoryItem, MemoryKind, Namespace,
-    tokenize_code_ident,
+    ScopeFilter, tokenize_code_ident,
 };
 use std::collections::HashSet;
 use std::ops::Bound;
@@ -288,6 +288,25 @@ impl FtsIndex {
         date_to: Option<u64>,
         limit: usize,
     ) -> Result<Vec<(MemoryId, f32)>, StoreError> {
+        let scope = match namespace {
+            Some(ns) => ScopeFilter::single(ns.clone(), include_sub_ns, false),
+            None => ScopeFilter::unscoped(),
+        };
+        self.search_scoped(query, &scope, kinds, tags, date_from, date_to, limit)
+    }
+
+    /// Executes a non-blocking lexical search filtered by a layered [`ScopeFilter`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_scoped(
+        &self,
+        query: &str,
+        scope: &ScopeFilter,
+        kinds: Option<&[MemoryKind]>,
+        tags: Option<&[String]>,
+        date_from: Option<u64>,
+        date_to: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<(MemoryId, f32)>, StoreError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -327,17 +346,44 @@ impl FtsIndex {
         let mut clauses: Vec<(Occur, Box<dyn Query>)> =
             vec![(Occur::Must, Box::new(BooleanQuery::new(lexical_clauses)))];
 
-        if let Some(ns) = namespace {
-            let field = if include_sub_ns {
-                self.fields.namespace_prefix
-            } else {
-                self.fields.namespace_exact
-            };
-            let term = Term::from_field_text(field, ns.as_str());
-            clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-            ));
+        if !scope.is_unscoped() {
+            let mut scope_seen: HashSet<(bool, String)> = HashSet::new();
+            let mut scope_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+            for layer in &scope.layers {
+                let key = (layer.include_children, layer.namespace.as_str().to_owned());
+                if scope_seen.insert(key) {
+                    let field = if layer.include_children {
+                        self.fields.namespace_prefix
+                    } else {
+                        self.fields.namespace_exact
+                    };
+                    let term = Term::from_field_text(field, layer.namespace.as_str());
+                    scope_clauses.push((
+                        Occur::Should,
+                        Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                    ));
+                }
+                if layer.include_ancestors {
+                    for anc in layer.namespace.ancestors() {
+                        let anc_key = (false, anc.as_str().to_owned());
+                        if scope_seen.insert(anc_key) {
+                            let term =
+                                Term::from_field_text(self.fields.namespace_exact, anc.as_str());
+                            scope_clauses.push((
+                                Occur::Should,
+                                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                            ));
+                        }
+                    }
+                }
+            }
+            if scope_clauses.len() == 1 {
+                if let Some((_, q)) = scope_clauses.pop() {
+                    clauses.push((Occur::Must, q));
+                }
+            } else if !scope_clauses.is_empty() {
+                clauses.push((Occur::Must, Box::new(BooleanQuery::new(scope_clauses))));
+            }
         }
 
         if let Some(ks) = kinds

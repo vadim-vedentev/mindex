@@ -36,9 +36,10 @@ Subcommands:
 - `mindex stdio [--linger-secs <N>]` *(default if no subcommand is provided)* — Run MCP over `stdio`. Concurrent `mindex stdio` processes targeting the same `data_dir` elect one **Leader** via `mindex.lock` (`std::fs::File::try_lock`) and route peer calls over `mindex.sock` with automatic failover promotion if the leader exits.
 - `mindex serve [--http 127.0.0.1:8742]` — Run an explicit long-lived Streamable HTTP daemon serving `/mcp`, while also exposing `mindex.sock` for local `stdio` clients and CLI commands.
 - `mindex inspect [--prefix <NS>] [--limit 20] [--json]` — Inspect store metrics, namespace counts, and recent active memories (routes via UDS automatically if a Leader is already running).
-- `mindex export <PATH>` — Export all immutable memories and edges to JSONL.
-- `mindex import <PATH>` — Import memories and edges from a JSONL snapshot.
+- `mindex export <PATH> [--namespace <NS>]` — Export immutable memories, edges, and scope rules to JSONL (optionally scoped to a namespace prefix).
+- `mindex import <PATH>` — Import memories, edges, and scope rules from a JSONL snapshot.
 - `mindex rebuild-fts` — Rebuild the Tantivy full-text index from persisted SurrealKV records.
+- `mindex scope inherit <CHILD> <PARENT> [--rationale <TEXT>]` / `uninherit` / `list [--prefix <NS>] [--history]` — Manage append-only persisted namespace scope-inheritance rules.
 
 All operational logs go to `stderr`; `stdout` is strictly reserved for MCP JSON-RPC frames in `stdio` mode and structured CLI output.
 

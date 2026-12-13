@@ -12,6 +12,7 @@ pub const PREFIX_DATE: u8 = 0x07;
 pub const PREFIX_TAG: u8 = 0x08;
 // Prefix `0x09` is intentionally reserved/retired (exact dedup lives in HotGraphCache).
 pub const PREFIX_META: u8 = 0x0A;
+pub const PREFIX_SCOPE_RULE: u8 = 0x0B;
 pub const PREFIX_FTS_PENDING: u8 = 0x0C;
 
 pub const META_TANTIVY_WATERMARK: &[u8] = b"\x0Atantivy_watermark";
@@ -126,6 +127,14 @@ pub fn ns_date_bounds(
         None => prefix_upper_bound(&exact).unwrap_or_else(|| vec![PREFIX_NS + 1]),
     };
     (start, end)
+}
+
+#[must_use]
+pub fn scope_rule_key(rule_id: MemoryId) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(17);
+    buf.push(PREFIX_SCOPE_RULE);
+    buf.extend_from_slice(&rule_id.to_bytes());
+    buf
 }
 
 #[must_use]

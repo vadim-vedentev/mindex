@@ -1,7 +1,7 @@
 use crate::error::StoreError;
 use mindex_core::{
     CaptureMode, CaptureSource, EdgeAssertion, EdgeKind, GitObjKind, MemoryId, MemoryItem,
-    MemoryKind, Namespace, RefTarget,
+    MemoryKind, Namespace, RefTarget, ScopeRule, ScopeRuleAction,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -62,6 +62,17 @@ struct WireEdgeAssertion<'a> {
     to: [u8; 16],
     kind: EdgeKind,
     created_at_ms: u64,
+    session_id: Option<Cow<'a, str>>,
+    rationale: Option<Cow<'a, str>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireScopeRule<'a> {
+    id: [u8; 16],
+    created_at_ms: u64,
+    child: Cow<'a, str>,
+    parent: Cow<'a, str>,
+    action: ScopeRuleAction,
     session_id: Option<Cow<'a, str>>,
     rationale: Option<Cow<'a, str>>,
 }
@@ -221,6 +232,34 @@ pub fn decode_edge(bytes: &[u8]) -> Result<EdgeAssertion, StoreError> {
         to: MemoryId::from_bytes(wire.to),
         kind: wire.kind,
         created_at_ms: wire.created_at_ms,
+        session_id: wire.session_id.map(Cow::into_owned),
+        rationale: wire.rationale.map(Cow::into_owned),
+    })
+}
+
+/// Encodes an immutable `ScopeRule` using `postcard`.
+pub fn encode_scope_rule(rule: &ScopeRule) -> Result<Vec<u8>, StoreError> {
+    let wire = WireScopeRule {
+        id: rule.id.to_bytes(),
+        created_at_ms: rule.created_at_ms,
+        child: Cow::Borrowed(rule.child.as_str()),
+        parent: Cow::Borrowed(rule.parent.as_str()),
+        action: rule.action,
+        session_id: rule.session_id.as_deref().map(Cow::Borrowed),
+        rationale: rule.rationale.as_deref().map(Cow::Borrowed),
+    };
+    Ok(postcard::to_stdvec(&wire)?)
+}
+
+/// Decodes a `ScopeRule` from `postcard` bytes stored in `SurrealKV`.
+pub fn decode_scope_rule(bytes: &[u8]) -> Result<ScopeRule, StoreError> {
+    let wire: WireScopeRule<'_> = postcard::from_bytes(bytes)?;
+    Ok(ScopeRule {
+        id: MemoryId::from_bytes(wire.id),
+        created_at_ms: wire.created_at_ms,
+        child: Namespace::parse(wire.child.as_ref())?,
+        parent: Namespace::parse(wire.parent.as_ref())?,
+        action: wire.action,
         session_id: wire.session_id.map(Cow::into_owned),
         rationale: wire.rationale.map(Cow::into_owned),
     })

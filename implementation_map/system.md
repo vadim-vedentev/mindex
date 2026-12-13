@@ -11,13 +11,13 @@
 
 ### Actors & Entrypoints
 - **MCP Clients** (IDE assistants, CLI agents) communicating via JSON-RPC over `stdio` or Streamable HTTP (`axum 0.8.9`) using `rmcp 3.10.0` (MCP `2026-07-28`, backward-compatible with `2025-11-25`).
-- **CLI Operators** invoking `mindex` subcommands (`stdio`, `serve`, `inspect`, `export`, `import`, `rebuild-fts`).
+- **CLI Operators** invoking `mindex` subcommands (`stdio`, `serve`, `inspect`, `export`, `import`, `rebuild-fts`, `scope`).
 - **Peer `mindex` Processes** sharing the same data directory (`resolve_data_dir`, including `./.mindex` CWD auto-detection) via the transparent Unix Domain Socket (UDS) auto-broker (`mindex.lock` / `mindex.sock` in `mindex-mcp`).
 
 ### System & Storage Boundaries
-- **Authoritative Local Store:** Embedded `SurrealKV 1.4.0` holding append-only primary memory items (`0x01`), edge assertions (`0x02`), and composite secondary indexes inside `<data_dir>`.
+- **Authoritative Local Store:** Embedded `SurrealKV 1.4.0` holding append-only primary memory items (`0x01`), edge assertions (`0x02`), scope-inheritance rules (`0x0B`), and composite secondary indexes inside `<data_dir>`.
 - **Derived Lexical Store:** Embedded `Tantivy 0.27.0` BM25 index synced asynchronously via the persistent `0x0C` (`PREFIX_FTS_PENDING`) outbox and rebuildable at any time from `SurrealKV`.
-- **Ephemeral Hot Memory:** Sharded-`RwLock` (`DashMap`) in-process `HotGraphCache` (graph adjacency, recent ref peers, exact/SimHash dedup sets, per-namespace stats) and `HotDeltaBuffer` (recent uncommitted lexical postings for immediate read-your-writes).
+- **Ephemeral Hot Memory:** Sharded-`RwLock` (`DashMap`) in-process `HotGraphCache` (graph adjacency, `EdgeKind::Scopes` qualifier rationales, recent ref peers, exact/SimHash + cross-scope advisory dedup sets, per-namespace stats & rollups, folded effective scope-inheritance rules) and `HotDeltaBuffer` (recent uncommitted lexical postings for immediate read-your-writes).
 
 ### Trust & Security Boundaries
 - **Ingress Content Guardrails:** All drafts, edge assertions, metadata (`session_id`, `agent`, `rationale`), and imported records pass structural bounds checking, NUL-byte validation, and `RegexSet` secret detection (`scan_secrets`) before persistence.
@@ -35,12 +35,12 @@
 
 ## 2. Design Insights & Core Invariants
 
-1. **Strict Immutability (Append-Only Epistemics):**
-   Persisted `MemoryItem` (`0x01`) and `EdgeAssertion` (`0x02`) records are never mutated or deleted in place. Corrections, contradictions, confirmations, merges, splits, resolutions, and retractions are written as new timestamped ULID items and directed edges (`EffectiveState` is computed lazily at query time).
-   *Why:* Preserves full decision lineage, enables deterministic `as_of` temporal queries, and eliminates read-modify-write locking.
+1. **Strict Immutability (Append-Only Epistemics & Scope Rules):**
+   Persisted `MemoryItem` (`0x01`), `EdgeAssertion` (`0x02`), and `ScopeRule` (`0x0B`) records are never mutated or deleted in place. Corrections, contradictions, confirmations, merges, splits, resolutions, retractions, and scope inheritance/uninheritance assertions are written as new timestamped ULID records (`EffectiveState` and effective scope inheritance are folded deterministically at query time).
+   *Why:* Preserves full decision and scope lineage, enables deterministic `as_of` temporal queries, and eliminates read-modify-write locking.
 
 2. **Conflict-Free Composite Keyspace (`MemoryId` ULID Suffix):**
-   Every primary record and secondary index key (`0x01`–`0x08`, `0x0C`) ends with a unique monotonic 128-bit `MemoryId` (ULID).
+   Every primary record and secondary index key (`0x01`–`0x08`, `0x0B`, `0x0C`) ends with a unique monotonic 128-bit `MemoryId` (ULID).
    *Why:* Concurrent writers generate lexicographically distinct keys and commit in `SurrealKV` without write-write contention on shared mutable buckets.
 
 3. **Context-Window Discipline:**
@@ -77,8 +77,8 @@ flowchart LR
 | `mindex-mcp` | `rmcp 3.10.0` server (7 tools, 5 resource templates + `mindex://stats`, 3 prompts, MRTR, tasks), HTTP `Host`/`Origin` + snapshot guards, UDS auto-broker & failover, CLI runner, benchmarks | No duplicate domain validation or raw KV access | [`05-mcp-v2-api-and-agent-capture.md`](05-mcp-v2-api-and-agent-capture.md) |
 
 ### Core Data Flows
-- **Write Path (`remember` / `remember_batch`):** Validate draft, metadata bounds & scan secrets (`mindex-core`) -> capture FTS rebuild epoch & acquire `ns`-hash stripe mutex for `CaptureMode::Auto` exact/SimHash deduplication against `HotGraphCache` (offloading duplicate `get` lookups to `spawn_blocking` after dropping the stripe guard) -> commit `0x01`–`0x08` + `0x0C` outbox entries in `SurrealKV` -> insert into `HotGraphCache` and `HotDeltaBuffer` -> return immediately -> background worker commits Tantivy batch on fixed deadline (`50ms` from first pending item or `256` items), evicts committed IDs (`evict_ids`), and prunes `0x0C`.
-- **Query Path (`query`):** Push `namespace`/`kind`/`tags`/`date` (bounded by `as_of`) into lexical (`HotDeltaBuffer` + zero-doc-store fast-field `Tantivy`) and structural index seeds -> bounded BFS noisy-OR spreading activation (default `associate_depth = 1`, `0..=3`) -> Stage 3 `as_of` + `follow_supersedes` + explicit filter resolution -> composite scoring (`0.45*bm25 + 0.30*act + 0.15*rec + 0.10*trust` / non-lexical `0.50*act + 0.30*rec + 0.20*trust`) + cursor filtering -> RAM `MemoryCard` projection (`Cards`) or chunked conditional `get_many` / `get_edge_details_many` (`Hybrid`/`Full`) + greedy `max_tokens` packing.
+- **Write Path (`remember` / `remember_batch`):** Validate draft, metadata bounds & scan secrets (`mindex-core`) -> capture FTS rebuild epoch & acquire `ns`-hash stripe mutex for `CaptureMode::Auto` exact/SimHash deduplication against `HotGraphCache` (plus advisory cross-scope duplicate check against ancestor/inherited scopes and non-canonical namespace root check; offloading duplicate `get` lookups to `spawn_blocking` after dropping the stripe guard) -> commit `0x01`–`0x08` + `0x0C` outbox entries in `SurrealKV` -> insert into `HotGraphCache` and `HotDeltaBuffer` -> return immediately -> background worker commits Tantivy batch on fixed deadline (`50ms` from first pending item or `256` items), evicts committed IDs (`evict_ids`), and prunes `0x0C`.
+- **Query Path (`query`):** Build layered `ScopeFilter` from primary `namespace` (`include_sub_namespaces`, `include_ancestors`), persisted `0x0B` `ScopeRule` inheritance (when `use_scope_rules = true`), and explicit `fallback_namespaces` -> push `ScopeFilter`/`kind`/`tags`/`date` (bounded by `as_of`) into lexical (`HotDeltaBuffer` + zero-doc-store fast-field `Tantivy`) and structural index seeds -> scope-bounded BFS noisy-OR spreading activation (default `associate_depth = 1`, `0..=3`; stays inside `ScopeFilter` unless `allow_cross_scope_activation = true`) -> Stage 3 `as_of` + `follow_supersedes` + explicit filter resolution -> specificity-weighted composite scoring (`(0.45*bm25 + 0.30*act + 0.15*rec + 0.10*trust) * scope_weight` / non-lexical `(0.50*act + 0.30*rec + 0.20*trust) * scope_weight`) + cursor filtering -> RAM `MemoryCard` projection (`Cards`, including live incoming `EdgeKind::Scopes` `scope_qualifiers`) or chunked conditional `get_many` / `get_edge_details_many` (`Hybrid`/`Full`) + greedy `max_tokens` packing.
 
 ---
 
@@ -86,8 +86,8 @@ flowchart LR
 
 | Target | Design Goal | Current Observed | Verification Source |
 | :--- | :--- | :--- | :--- |
-| Workspace test pass rate | 100% passing, 0 skipped/ignored | 45 passed, 0 failed (`mindex-core` unit: 1, `core_tests`: 11, `store_tests`: 16, `query_tests`: 8, `broker_tests`: 5, `mcp_tests`: 4) — `rustc 1.100.1`, `2026-12-12` | `cargo test --workspace --offline` |
-| Static safety & formatting | 0 clippy/cargo warnings (`-D warnings`), 0 fmt diffs | 0 warnings (including `cargo::unused_dependencies`), 0 formatting diffs — `rustc 1.100.1`, `2026-12-12` | `cargo clippy --workspace --all-targets --offline -- -D warnings` & `cargo fmt --all -- --check` |
+| Workspace test pass rate | 100% passing, 0 skipped/ignored | 49 passed, 0 failed (`mindex-core` unit: 1, `core_tests`: 12, `store_tests`: 17, `query_tests`: 9, `broker_tests`: 5, `mcp_tests`: 5) — `rustc 1.100.1`, `2026-12-13` | `cargo test --workspace --offline` |
+| Static safety & formatting | 0 clippy/cargo warnings (`-D warnings`), 0 fmt diffs | 0 warnings (including `cargo::unused_dependencies`), 0 formatting diffs — `rustc 1.100.1`, `2026-12-13` | `cargo clippy --workspace --all-targets --offline -- -D warnings` & `cargo fmt --all -- --check` |
 | Parallel writes (`eventual`, 800 items) | Sub-ms latency & high burst throughput | `19,969.8` / `50,571.1` / `70,990.2` / `78,364.0` ops/s (`1`/`4`/`8`/`16` tasks); `0.09ms` p50 / `0.38ms` p99 (`8` tasks) — `rustc 1.100.1`, `2026-12-12` | `cargo run -p mindex-mcp --example bench --release --offline` |
 | Parallel writes (`immediate`, 200 items, 8 tasks) | Sub-ms durable write commit | `75,350.2` ops/s; `0.08ms` p50 / `0.28ms` p99 — `rustc 1.100.1`, `2026-12-12` | `cargo run -p mindex-mcp --example bench --release --offline` |
 | Lock-free point lookups (`get`, 1,000 nodes, 20k ops) | Microsecond read latency scaling across tasks | `1,058,273.7` / `2,236,742.7` / `3,944,383.4` / `4,165,494.3` ops/s (`1`/`4`/`8`/`16` tasks); `1.0us` p50 / `2.0us` p99 (`8` tasks) — `rustc 1.100.1`, `2026-12-12` | `cargo run -p mindex-mcp --example bench --release --offline` |

@@ -15,4 +15,4 @@ pub use engine::{
     MemoryStore, RememberOutcome, ScrubFinding, ScrubReport, StoreConfig, StoreStats,
 };
 pub use error::StoreError;
-pub use hot_cache::{CompactNodeMeta, NamespaceInfo, RefMatchMode};
+pub use hot_cache::{ActiveScopeLink, CompactNodeMeta, NamespaceInfo, RefMatchMode};

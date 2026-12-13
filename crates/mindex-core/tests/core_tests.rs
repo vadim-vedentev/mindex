@@ -83,6 +83,20 @@ fn ref_target_normalization_and_keys() -> Result<(), Box<dyn Error>> {
         g.canonical_index_key(),
         (
             RefTarget::KIND_GIT_OBJECT,
+            "commit:abcdef1234567890@vadim/mindex".to_owned()
+        )
+    );
+    let g_unqualified = RefTarget::GitObject {
+        repo: None,
+        kind: GitObjKind::Commit,
+        oid: "ABCDEF1234567890".to_owned(),
+        path: None,
+    }
+    .normalize()?;
+    assert_eq!(
+        g_unqualified.canonical_index_key(),
+        (
+            RefTarget::KIND_GIT_OBJECT,
             "commit:abcdef1234567890".to_owned()
         )
     );
@@ -670,5 +684,96 @@ fn metadata_secrets_bounds_nul_bytes_and_utf8_summary_clip() -> Result<(), Box<d
     assert!(clipped.summary.len() <= MAX_SUMMARY_BYTES);
     assert!(clipped.summary.ends_with("..."));
 
+    Ok(())
+}
+
+#[test]
+fn namespace_ancestors_canonical_roots_scope_filter_and_scope_rule_validation()
+-> Result<(), Box<dyn Error>> {
+    use mindex_core::{
+        ScopeFilter, ScopeLayer, ScopeRuleAction, build_scope_rule,
+        compute_scope_free_content_hash, scrub_scope_rule,
+    };
+
+    let leaf = Namespace::parse("repo/mindex/storage")?;
+    assert_eq!(leaf.root_segment(), "repo");
+    assert_eq!(leaf.depth(), 3);
+    assert!(leaf.is_canonical_root());
+    assert_eq!(
+        leaf.ancestors(),
+        vec![Namespace::parse("repo/mindex")?, Namespace::parse("repo")?]
+    );
+    assert!(Namespace::parse("repo")?.ancestors().is_empty());
+
+    let non_canon = Namespace::parse("project/legacy")?;
+    assert!(!non_canon.is_canonical_root());
+
+    let parent = Namespace::parse("repo/mindex")?;
+    let sibling = Namespace::parse("repo/other")?;
+    assert!(parent.matches_lineage(&leaf, false, true));
+    assert!(!parent.matches_lineage(&leaf, true, false));
+    assert!(leaf.matches_lineage(&parent, true, false));
+    assert!(!sibling.matches_lineage(&leaf, true, true));
+
+    let scope = ScopeFilter {
+        layers: vec![
+            ScopeLayer {
+                namespace: leaf.clone(),
+                include_children: true,
+                include_ancestors: true,
+                weight: 1.0,
+            },
+            ScopeLayer {
+                namespace: Namespace::parse("user/preferences")?,
+                include_children: true,
+                include_ancestors: false,
+                weight: 0.85,
+            },
+        ],
+    };
+    assert!(scope.matches(&leaf));
+    assert!(scope.matches(&parent));
+    assert!(scope.matches(&Namespace::parse("user/preferences")?));
+    assert!(!scope.matches(&sibling));
+    assert!((scope.specificity_weight(&leaf) - 1.0).abs() < 1e-6);
+    assert!((scope.specificity_weight(&parent) - 0.85).abs() < 1e-6);
+    assert!((scope.specificity_weight(&Namespace::parse("repo")?) - 0.7225).abs() < 1e-4);
+    assert_eq!(scope.specificity_weight(&sibling), 0.0);
+
+    // Scope-free content hash matches across namespaces while exact content hash differs.
+    let h_ns_a = compute_content_hash(&leaf, MemoryKind::Fact, "Same fact", "Body");
+    let h_ns_b = compute_content_hash(&parent, MemoryKind::Fact, "Same fact", "Body");
+    assert_ne!(h_ns_a, h_ns_b);
+    let sf_a = compute_scope_free_content_hash(MemoryKind::Fact, "Same   FACT", "body");
+    let sf_b = compute_scope_free_content_hash(MemoryKind::Fact, "same fact", "BODY");
+    assert_eq!(sf_a, sf_b);
+
+    // ScopeRule validation rejects self-inheritance and secrets.
+    let self_rule = build_scope_rule(
+        parent.clone(),
+        parent.clone(),
+        ScopeRuleAction::Inherit,
+        None,
+        None,
+    );
+    assert!(matches!(self_rule, Err(CoreError::InvalidScopeRule(_))));
+
+    let secret_rule = build_scope_rule(
+        parent.clone(),
+        Namespace::parse("user/preferences")?,
+        ScopeRuleAction::Inherit,
+        None,
+        Some("ghp_1234567890abcdefghijklmnopqrstuv1234".to_owned()),
+    );
+    assert!(matches!(secret_rule, Err(CoreError::SecretDetected { .. })));
+
+    let valid_rule = build_scope_rule(
+        parent,
+        Namespace::parse("user/preferences")?,
+        ScopeRuleAction::Inherit,
+        Some("sess-1".to_owned()),
+        Some("Inherit global user preferences".to_owned()),
+    )?;
+    assert!(scrub_scope_rule(&valid_rule).is_empty());
     Ok(())
 }

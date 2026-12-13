@@ -1,8 +1,9 @@
 use dashmap::DashMap;
 use mindex_core::{
     BOOST_BODY, BOOST_REFS, BOOST_SUMMARY, BOOST_TAGS, CaptureMode, CompactEdge, EdgeAssertion,
-    EffectiveState, EpistemicAccumulator, MemoryCard, MemoryId, MemoryItem, MemoryKind, Namespace,
-    RefTarget, fold_effective_state, hamming_distance,
+    EdgeKind, EffectiveState, EpistemicAccumulator, MemoryCard, MemoryId, MemoryItem, MemoryKind,
+    Namespace, RefTarget, ScopeFilter, ScopeRule, ScopeRuleAction, compute_scope_free_content_hash,
+    fold_effective_state, hamming_distance,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -26,7 +27,11 @@ pub enum RefMatchMode {
 const MAX_RECENT_SIMHASH_PER_NS: usize = 64;
 const MAX_REF_PEERS_PER_KEY: usize = 128;
 const MAX_EXACT_DEDUP_IDS: usize = 4;
+const MAX_GLOBAL_DEDUP_IDS: usize = 16;
 const EDGE_HASH_THRESHOLD: usize = 16;
+const MAX_SCOPE_QUALIFIERS: usize = 4;
+const MAX_SCOPE_INHERIT_DEPTH: u8 = 4;
+const MAX_RESOLVED_SCOPES: usize = 16;
 
 /// Compact node metadata kept in RAM for sub-microsecond filtering, cards, and graph traversal.
 #[derive(Debug, Clone)]
@@ -42,11 +47,24 @@ pub struct CompactNodeMeta {
     pub tags: Vec<String>,
 }
 
+/// Effective active scope-inheritance edge folded from immutable `0x0B` `ScopeRule` records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveScopeLink {
+    pub child: String,
+    pub parent: String,
+    pub rule_id: MemoryId,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+}
+
 /// Aggregated counters per namespace exposed via `memory_namespaces`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NamespaceInfo {
     pub namespace: String,
     pub total_items: u64,
+    #[serde(default)]
+    pub direct_items: u64,
     pub active: u64,
     pub verified: u64,
     pub contested: u64,
@@ -54,6 +72,10 @@ pub struct NamespaceInfo {
     pub retracted: u64,
     pub resolved: u64,
     pub last_created_ms: u64,
+    #[serde(default)]
+    pub is_virtual: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherits: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -88,10 +110,12 @@ impl NsStatsCounters {
         }
     }
 
-    fn snapshot(&self, namespace: &Namespace) -> NamespaceInfo {
+    fn snapshot(&self, namespace: &Namespace, inherits: Vec<String>) -> NamespaceInfo {
+        let total = self.total_items.load(Ordering::Relaxed);
         NamespaceInfo {
             namespace: namespace.as_str().to_owned(),
-            total_items: self.total_items.load(Ordering::Relaxed),
+            total_items: total,
+            direct_items: total,
             active: self.active.load(Ordering::Relaxed),
             verified: self.verified.load(Ordering::Relaxed),
             contested: self.contested.load(Ordering::Relaxed),
@@ -99,6 +123,8 @@ impl NsStatsCounters {
             retracted: self.retracted.load(Ordering::Relaxed),
             resolved: self.resolved.load(Ordering::Relaxed),
             last_created_ms: self.last_created_ms.load(Ordering::Relaxed),
+            is_virtual: false,
+            inherits,
         }
     }
 }
@@ -164,11 +190,15 @@ pub struct HotGraphCache {
     edges_in: DashMap<MemoryId, EdgeBucket>,
     edge_count: AtomicU64,
     epistemic: DashMap<MemoryId, NodeEpistemic>,
+    scope_edge_rationales: DashMap<MemoryId, Arc<str>>,
     ref_peers: DashMap<(u8, String), RefPeerBucket>,
     ref_lower_index: RwLock<BTreeMap<(u8, String), Vec<String>>>,
     dedup_exact: DashMap<(u64, u64), Vec<MemoryId>>,
+    dedup_content_global: DashMap<u64, Vec<MemoryId>>,
     ns_recent_simhash: DashMap<Namespace, VecDeque<(MemoryId, u64)>>,
     ns_stats: DashMap<Namespace, NsStatsCounters>,
+    scope_rules: RwLock<Vec<ScopeRule>>,
+    scope_rule_ids: DashMap<MemoryId, ()>,
 }
 
 impl Default for HotGraphCache {
@@ -186,11 +216,15 @@ impl HotGraphCache {
             edges_in: DashMap::new(),
             edge_count: AtomicU64::new(0),
             epistemic: DashMap::new(),
+            scope_edge_rationales: DashMap::new(),
             ref_peers: DashMap::new(),
             ref_lower_index: RwLock::new(BTreeMap::new()),
             dedup_exact: DashMap::new(),
+            dedup_content_global: DashMap::new(),
             ns_recent_simhash: DashMap::new(),
             ns_stats: DashMap::new(),
+            scope_rules: RwLock::new(Vec::new()),
+            scope_rule_ids: DashMap::new(),
         }
     }
 
@@ -234,10 +268,62 @@ impl HotGraphCache {
             summary: meta.summary.as_ref().to_owned(),
             tags: meta.tags.clone(),
             ref_count: meta.references.len(),
+            scope_qualifiers: self.scope_qualifiers(id, as_of_ms),
             body: None,
             references: Vec::new(),
             edges: Vec::new(),
         })
+    }
+
+    /// Collects live incoming `EdgeKind::Scopes` applicability qualifiers for `id` at `as_of_ms`.
+    #[must_use]
+    pub fn scope_qualifiers(&self, id: MemoryId, as_of_ms: Option<u64>) -> Vec<String> {
+        let Some(bucket) = self.edges_in.get(&id) else {
+            return Vec::new();
+        };
+        let mut scope_edges: Vec<CompactEdge> = bucket
+            .edges
+            .iter()
+            .copied()
+            .filter(|e| {
+                !e.outbound
+                    && e.kind == EdgeKind::Scopes
+                    && as_of_ms.is_none_or(|cutoff| e.created_at_ms <= cutoff)
+            })
+            .collect();
+        if scope_edges.is_empty() {
+            return Vec::new();
+        }
+        scope_edges.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| b.edge_id.cmp(&a.edge_id))
+        });
+
+        let mut out = Vec::new();
+        for edge in scope_edges {
+            let Some(src_meta) = self.nodes.get(&edge.peer) else {
+                continue;
+            };
+            if as_of_ms.is_some_and(|cutoff| src_meta.created_at_ms > cutoff) {
+                continue;
+            }
+            if !self.effective_state(edge.peer, as_of_ms).is_live() {
+                continue;
+            }
+            let text = self
+                .scope_edge_rationales
+                .get(&edge.edge_id)
+                .map(|r| r.value().as_ref().to_owned())
+                .unwrap_or_else(|| src_meta.summary.as_ref().to_owned());
+            if !text.is_empty() && !out.contains(&text) {
+                out.push(text);
+                if out.len() >= MAX_SCOPE_QUALIFIERS {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     #[must_use]
@@ -316,6 +402,45 @@ impl HotGraphCache {
         None
     }
 
+    /// Probes ancestor and persisted-inherited scopes for an identical active memory
+    /// (advisory only — does not suppress persistence).
+    #[must_use]
+    pub fn find_inherited_exact_duplicate(
+        &self,
+        item_ns: &Namespace,
+        scope_free_hash: u64,
+        ancestors: &[Namespace],
+        inherited: &[Namespace],
+        excluded: Option<&HashSet<MemoryId>>,
+    ) -> Option<(MemoryId, Namespace)> {
+        if ancestors.is_empty() && inherited.is_empty() {
+            return None;
+        }
+        let candidates = self.dedup_content_global.get(&scope_free_hash)?;
+        for &cand_id in candidates.iter().rev() {
+            if excluded.is_some_and(|ex| ex.contains(&cand_id)) {
+                continue;
+            }
+            if !self.effective_state(cand_id, None).is_live() {
+                continue;
+            }
+            let Some(meta) = self.nodes.get(&cand_id) else {
+                continue;
+            };
+            if &meta.namespace == item_ns {
+                continue;
+            }
+            let matches_ancestor = ancestors.iter().any(|a| &meta.namespace == a);
+            let matches_inherited = inherited
+                .iter()
+                .any(|inh| meta.namespace.matches_prefix(inh));
+            if matches_ancestor || matches_inherited {
+                return Some((cand_id, meta.namespace.clone()));
+            }
+        }
+        None
+    }
+
     /// Inserts a newly persisted (or recovered) `MemoryItem` into RAM indexes.
     pub fn insert_item(&self, item: &MemoryItem) {
         let meta = Arc::new(CompactNodeMeta {
@@ -351,7 +476,7 @@ impl HotGraphCache {
             }
         }
 
-        // Exact & SimHash dedup tracking.
+        // Exact & SimHash dedup tracking (exact-namespace + scope-free advisory index).
         let ns_hash = xxh3_64(item.namespace.as_str().as_bytes());
         self.dedup_exact
             .entry((ns_hash, item.content_hash))
@@ -359,6 +484,19 @@ impl HotGraphCache {
                 if !list.contains(&item.id) {
                     list.push(item.id);
                     if list.len() > MAX_EXACT_DEDUP_IDS {
+                        list.remove(0);
+                    }
+                }
+            })
+            .or_insert_with(|| vec![item.id]);
+
+        let scope_free_hash = compute_scope_free_content_hash(item.kind, &item.summary, &item.body);
+        self.dedup_content_global
+            .entry(scope_free_hash)
+            .and_modify(|list| {
+                if !list.contains(&item.id) {
+                    list.push(item.id);
+                    if list.len() > MAX_GLOBAL_DEDUP_IDS {
                         list.remove(0);
                     }
                 }
@@ -409,6 +547,12 @@ impl HotGraphCache {
         if !inserted {
             return self.effective_state(edge.to, None);
         }
+        if edge.kind == EdgeKind::Scopes
+            && let Some(rat) = edge.rationale.as_deref().map(str::trim)
+            && !rat.is_empty()
+        {
+            self.scope_edge_rationales.insert(edge.id, Arc::from(rat));
+        }
         self.edge_count.fetch_add(1, Ordering::Relaxed);
 
         let (old_state, new_state) = {
@@ -437,9 +581,22 @@ impl HotGraphCache {
         id: MemoryId,
         cap_per_ref: usize,
     ) -> Vec<(MemoryId, RefTarget)> {
+        self.shared_reference_peers_scoped(id, cap_per_ref, None)
+    }
+
+    /// Returns peer IDs sharing any external reference with `id`, filtering by `scope`
+    /// before consuming `cap_per_ref` so out-of-scope peers cannot crowd out in-scope bridges.
+    #[must_use]
+    pub fn shared_reference_peers_scoped(
+        &self,
+        id: MemoryId,
+        cap_per_ref: usize,
+        scope: Option<&ScopeFilter>,
+    ) -> Vec<(MemoryId, RefTarget)> {
         let Some(meta) = self.nodes.get(&id) else {
             return Vec::new();
         };
+        let active_scope = scope.filter(|s| !s.is_unscoped());
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         seen.insert(id);
@@ -450,6 +607,14 @@ impl HotGraphCache {
                 for &peer_id in peers.ids.iter().rev() {
                     if count >= cap_per_ref {
                         break;
+                    }
+                    if let Some(s) = active_scope
+                        && !self
+                            .nodes
+                            .get(&peer_id)
+                            .is_some_and(|m| s.matches(&m.namespace))
+                    {
+                        continue;
                     }
                     if seen.insert(peer_id) {
                         out.push((peer_id, ref_target.clone()));
@@ -567,6 +732,171 @@ impl HotGraphCache {
         out
     }
 
+    /// Records an immutable append-only `ScopeRule` in RAM (idempotent by `rule.id`).
+    pub fn insert_scope_rule(&self, rule: ScopeRule) -> bool {
+        if self.scope_rule_ids.insert(rule.id, ()).is_some() {
+            return false;
+        }
+        let mut rules = match self.scope_rules.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        rules.push(rule);
+        rules.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        true
+    }
+
+    #[must_use]
+    pub fn contains_scope_rule(&self, id: MemoryId) -> bool {
+        self.scope_rule_ids.contains_key(&id)
+    }
+
+    /// Returns append-only `ScopeRule` history optionally filtered to rules whose `child` matches `prefix`.
+    #[must_use]
+    pub fn scope_rules_history(&self, prefix: Option<&Namespace>) -> Vec<ScopeRule> {
+        let rules = match self.scope_rules.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        rules
+            .iter()
+            .filter(|r| prefix.is_none_or(|p| r.child.matches_prefix(p)))
+            .cloned()
+            .collect()
+    }
+
+    fn folded_latest_rules(
+        &self,
+        as_of_ms: Option<u64>,
+    ) -> HashMap<(Namespace, Namespace), ScopeRule> {
+        let rules = match self.scope_rules.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut latest: HashMap<(Namespace, Namespace), ScopeRule> = HashMap::new();
+        for rule in rules.iter() {
+            if as_of_ms.is_some_and(|cutoff| rule.created_at_ms > cutoff) {
+                continue;
+            }
+            let key = (rule.child.clone(), rule.parent.clone());
+            match latest.get(&key) {
+                Some(cur) if (cur.created_at_ms, cur.id) >= (rule.created_at_ms, rule.id) => {}
+                _ => {
+                    latest.insert(key, rule.clone());
+                }
+            }
+        }
+        latest
+    }
+
+    /// Returns all active folded scope-inheritance edges at `as_of_ms`.
+    #[must_use]
+    pub fn active_scope_links(
+        &self,
+        prefix: Option<&Namespace>,
+        as_of_ms: Option<u64>,
+    ) -> Vec<ActiveScopeLink> {
+        let latest = self.folded_latest_rules(as_of_ms);
+        let mut links: Vec<ActiveScopeLink> = latest
+            .into_values()
+            .filter(|r| {
+                r.action == ScopeRuleAction::Inherit
+                    && prefix.is_none_or(|p| r.child.matches_prefix(p))
+            })
+            .map(|r| ActiveScopeLink {
+                child: r.child.as_str().to_owned(),
+                parent: r.parent.as_str().to_owned(),
+                rule_id: r.id,
+                created_at_ms: r.created_at_ms,
+                rationale: r.rationale,
+            })
+            .collect();
+        links.sort_by(|a, b| a.child.cmp(&b.child).then_with(|| a.parent.cmp(&b.parent)));
+        links
+    }
+
+    fn direct_inherited_parents_from_folded(
+        ns: &Namespace,
+        latest: &HashMap<(Namespace, Namespace), ScopeRule>,
+    ) -> Vec<Namespace> {
+        let mut owners = Vec::with_capacity(ns.depth());
+        owners.push(ns.clone());
+        owners.extend(ns.ancestors());
+
+        let mut decided: HashSet<Namespace> = HashSet::new();
+        let mut out = Vec::new();
+        for owner in owners {
+            let mut matching_rules: Vec<&ScopeRule> =
+                latest.values().filter(|r| r.child == owner).collect();
+            matching_rules.sort_by(|a, b| a.parent.cmp(&b.parent));
+            for rule in matching_rules {
+                if decided.insert(rule.parent.clone())
+                    && rule.action == ScopeRuleAction::Inherit
+                    && rule.parent != *ns
+                {
+                    out.push(rule.parent.clone());
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Resolves effective persisted inherited scopes reachable from `root` via prefix-aware BFS
+    /// (bounded by depth 4 and 16 scopes, cycle-safe).
+    #[must_use]
+    pub fn resolve_inherited_scopes(
+        &self,
+        root: &Namespace,
+        as_of_ms: Option<u64>,
+    ) -> Vec<(Namespace, u8)> {
+        let latest = self.folded_latest_rules(as_of_ms);
+        if latest.is_empty() {
+            return Vec::new();
+        }
+        let mut visited: HashSet<Namespace> = HashSet::new();
+        visited.insert(root.clone());
+        let mut queue: VecDeque<(Namespace, u8)> = VecDeque::new();
+        queue.push_back((root.clone(), 0));
+        let mut out: Vec<(Namespace, u8)> = Vec::new();
+
+        while let Some((curr, hop)) = queue.pop_front() {
+            if hop >= MAX_SCOPE_INHERIT_DEPTH || out.len() >= MAX_RESOLVED_SCOPES {
+                break;
+            }
+            for parent in Self::direct_inherited_parents_from_folded(&curr, &latest) {
+                if visited.insert(parent.clone()) {
+                    let next_hop = hop + 1;
+                    out.push((parent.clone(), next_hop));
+                    if out.len() >= MAX_RESOLVED_SCOPES {
+                        break;
+                    }
+                    queue.push_back((parent, next_hop));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// Returns `true` if adding `child -> inherits -> parent` would introduce a direct,
+    /// transitive, or prefix-induced inheritance cycle.
+    #[must_use]
+    pub fn would_create_scope_cycle(&self, child: &Namespace, parent: &Namespace) -> bool {
+        if child == parent || parent.matches_prefix(child) {
+            return true;
+        }
+        let reachable = self.resolve_inherited_scopes(parent, None);
+        reachable
+            .iter()
+            .any(|(ns, _)| child.matches_prefix(ns) || ns.matches_prefix(child))
+    }
+
     /// Lists all active namespaces matching `prefix` (exact or child hierarchy).
     #[must_use]
     pub fn matching_namespaces(&self, prefix: &Namespace) -> Vec<Namespace> {
@@ -580,16 +910,97 @@ impl HotGraphCache {
         list
     }
 
+    /// Lists all active concrete namespaces matching a layered [`ScopeFilter`].
     #[must_use]
-    pub fn namespace_stats(&self, prefix: Option<&Namespace>) -> Vec<NamespaceInfo> {
-        let mut res: Vec<NamespaceInfo> = self
+    pub fn matching_namespaces_for_scope(&self, scope: &ScopeFilter) -> Vec<Namespace> {
+        let mut list: Vec<Namespace> = self
             .ns_stats
             .iter()
-            .filter(|entry| prefix.is_none_or(|p| entry.key().matches_prefix(p)))
-            .map(|entry| entry.value().snapshot(entry.key()))
+            .filter(|entry| scope.matches(entry.key()))
+            .map(|entry| entry.key().clone())
             .collect();
-        res.sort_by(|a, b| a.namespace.cmp(&b.namespace));
-        res
+        list.sort();
+        list
+    }
+
+    #[must_use]
+    pub fn namespace_stats(&self, prefix: Option<&Namespace>) -> Vec<NamespaceInfo> {
+        self.namespace_stats_with_rollups(prefix).0
+    }
+
+    /// Returns `(concrete_namespaces, subtree_rollups)` where `subtree_rollups` aggregates
+    /// virtual and non-leaf parent prefix totals across all matching descendants.
+    #[must_use]
+    pub fn namespace_stats_with_rollups(
+        &self,
+        prefix: Option<&Namespace>,
+    ) -> (Vec<NamespaceInfo>, Vec<NamespaceInfo>) {
+        let latest_rules = self.folded_latest_rules(None);
+        let all_concrete: Vec<(Namespace, NamespaceInfo)> = self
+            .ns_stats
+            .iter()
+            .map(|entry| {
+                let ns = entry.key().clone();
+                let inherits = Self::direct_inherited_parents_from_folded(&ns, &latest_rules)
+                    .into_iter()
+                    .map(|p| p.as_str().to_owned())
+                    .collect();
+                let info = entry.value().snapshot(&ns, inherits);
+                (ns, info)
+            })
+            .collect();
+
+        let mut concrete: Vec<NamespaceInfo> = all_concrete
+            .iter()
+            .filter(|(ns, _)| prefix.is_none_or(|p| ns.matches_prefix(p)))
+            .map(|(_, info)| info.clone())
+            .collect();
+        concrete.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+
+        // Build ancestor rollup keys from every concrete namespace with children/ancestors.
+        let mut ancestor_set: HashSet<Namespace> = HashSet::new();
+        for (ns, _) in &all_concrete {
+            for anc in ns.ancestors() {
+                if prefix.is_none_or(|p| anc.matches_prefix(p)) {
+                    ancestor_set.insert(anc);
+                }
+            }
+        }
+        let concrete_map: HashMap<&Namespace, &NamespaceInfo> =
+            all_concrete.iter().map(|(ns, info)| (ns, info)).collect();
+
+        let mut rollups: Vec<NamespaceInfo> = ancestor_set
+            .into_iter()
+            .map(|anc| {
+                let direct_entry = concrete_map.get(&anc).copied();
+                let mut agg = NamespaceInfo {
+                    namespace: anc.as_str().to_owned(),
+                    direct_items: direct_entry.map_or(0, |d| d.direct_items),
+                    is_virtual: direct_entry.is_none(),
+                    inherits: Self::direct_inherited_parents_from_folded(&anc, &latest_rules)
+                        .into_iter()
+                        .map(|p| p.as_str().to_owned())
+                        .collect(),
+                    ..NamespaceInfo::default()
+                };
+                for (ns, info) in &all_concrete {
+                    if ns.matches_prefix(&anc) {
+                        agg.total_items += info.total_items;
+                        agg.active += info.active;
+                        agg.verified += info.verified;
+                        agg.contested += info.contested;
+                        agg.superseded += info.superseded;
+                        agg.retracted += info.retracted;
+                        agg.resolved += info.resolved;
+                        agg.last_created_ms = agg.last_created_ms.max(info.last_created_ms);
+                    }
+                }
+                agg
+            })
+            .collect();
+        rollups.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+
+        (concrete, rollups)
     }
 }
 
@@ -682,6 +1093,25 @@ impl HotDeltaBuffer {
         date_from: Option<u64>,
         date_to: Option<u64>,
     ) -> Vec<(MemoryId, f32)> {
+        let scope = match namespace {
+            Some(ns) => ScopeFilter::single(ns.clone(), include_sub_ns, false),
+            None => ScopeFilter::unscoped(),
+        };
+        self.search_scoped(query, &scope, kinds, tags, date_from, date_to)
+    }
+
+    /// Searches pending uncommitted docs filtered by a layered [`ScopeFilter`].
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn search_scoped(
+        &self,
+        query: &str,
+        scope: &ScopeFilter,
+        kinds: Option<&[MemoryKind]>,
+        tags: Option<&[String]>,
+        date_from: Option<u64>,
+        date_to: Option<u64>,
+    ) -> Vec<(MemoryId, f32)> {
         let q_tokens = tokenize_code_ident(query);
         if q_tokens.is_empty() || self.docs.is_empty() {
             return Vec::new();
@@ -713,15 +1143,8 @@ impl HotDeltaBuffer {
                 continue;
             };
             let item = &doc.item;
-            if let Some(ns) = namespace {
-                let matched = if include_sub_ns {
-                    item.namespace.matches_prefix(ns)
-                } else {
-                    &item.namespace == ns
-                };
-                if !matched {
-                    continue;
-                }
+            if !scope.matches(&item.namespace) {
+                continue;
             }
             if let Some(ks) = kinds
                 && !ks.contains(&item.kind)

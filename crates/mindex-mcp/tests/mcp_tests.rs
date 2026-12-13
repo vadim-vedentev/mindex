@@ -1310,3 +1310,347 @@ async fn memory_remember_soft_body_warning_and_link_rejects_from_with_refs() -> 
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_scope_rules_inline_link_inheritance_rollups_warnings_and_prompt() -> Result<()> {
+    let dir = tempdir()?;
+    let store = Arc::new(MemoryStore::open(StoreConfig::new(dir.path().to_path_buf())).await?);
+    let query = Arc::new(QueryEngine::new(Arc::clone(&store)));
+    let server = MindexServer::new(Arc::clone(&store), query);
+
+    let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+    let server_task = tokio::spawn(async move {
+        let running = serve_server(server, server_io).await?;
+        let _ = running.waiting().await?;
+        anyhow::Ok(())
+    });
+
+    let (read_half, mut write_half) = tokio::io::split(client_io);
+    let mut reader = BufReader::new(read_half);
+
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": { "name": "scope-test-client", "version": "1.0.0" }
+            }
+        }),
+    )
+    .await?;
+    let _ = read_jsonrpc_line(&mut reader).await?;
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await?;
+
+    // 1. Persisted scope inheritance rule: `repo` -> `user/preferences`.
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_maintain",
+                "arguments": {
+                    "action": "scope_inherit",
+                    "child_namespace": "repo",
+                    "parent_namespace": "user/preferences",
+                    "rationale": "All repos inherit user preferences"
+                }
+            }
+        }),
+    )
+    .await?;
+    let rule_resp = read_jsonrpc_line(&mut reader).await?;
+    assert_eq!(rule_resp["result"]["isError"], Value::Bool(false));
+    assert_eq!(
+        rule_resp["result"]["structuredContent"]["rule"]["child"],
+        "repo"
+    );
+
+    // 2. Store a user preference, a non-canonical namespace item, and an identical auto item in repo/mindex/storage.
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_remember",
+                "arguments": {
+                    "capture_mode": "auto",
+                    "items": [
+                        {
+                            "namespace": "user/preferences",
+                            "kind": "procedure",
+                            "summary": "Verify Rust changes with clippy -D warnings",
+                            "body": "Run cargo fmt, clippy, and test before finishing."
+                        },
+                        {
+                            "namespace": "project/legacy",
+                            "kind": "fact",
+                            "summary": "Legacy project namespace note"
+                        },
+                        {
+                            "namespace": "repo/mindex/storage",
+                            "kind": "procedure",
+                            "summary": "Verify Rust changes with clippy -D warnings",
+                            "body": "Run cargo fmt, clippy, and test before finishing."
+                        }
+                    ]
+                }
+            }
+        }),
+    )
+    .await?;
+    let rem_resp = read_jsonrpc_line(&mut reader).await?;
+    assert_eq!(rem_resp["result"]["isError"], Value::Bool(false));
+    let warnings = rem_resp["result"]["structuredContent"]["warnings"]
+        .as_array()
+        .ok_or_else(|| anyhow!("missing warnings array"))?;
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("non-canonical namespace root 'project'"))),
+        "expected non-canonical warning in {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("ancestor/inherited scope 'user/preferences'"))),
+        "expected inherited exact-dup warning in {warnings:?}"
+    );
+    let storage_id = rem_resp["result"]["structuredContent"]["stored"][2]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing storage_id"))?
+        .to_owned();
+
+    // 3. Inline `memory_link` without `namespace` inherits target's namespace (`repo/mindex/storage`)
+    // instead of `"default"`, so supersession stays visible under `repo/mindex/storage`.
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_link",
+                "arguments": {
+                    "to_id": storage_id,
+                    "kind": "supersedes",
+                    "rationale": "Updated Rust clippy verification procedure for storage crate"
+                }
+            }
+        }),
+    )
+    .await?;
+    let link_resp = read_jsonrpc_line(&mut reader).await?;
+    assert_eq!(link_resp["result"]["isError"], Value::Bool(false));
+    let superseding_id = link_resp["result"]["structuredContent"]["from_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing inline from_id"))?
+        .to_owned();
+
+    // Attach a `scopes` qualifier to the superseding memory.
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_link",
+                "arguments": {
+                    "to_id": superseding_id,
+                    "kind": "scopes",
+                    "rationale": "Only on rustc >= 1.100"
+                }
+            }
+        }),
+    )
+    .await?;
+    let scope_link_resp = read_jsonrpc_line(&mut reader).await?;
+    assert_eq!(scope_link_resp["result"]["isError"], Value::Bool(false));
+
+    // Query `repo/mindex/storage` -> returns superseding memory (NOT vanished into `"default"`)
+    // with `scope_qualifiers` populated, AND inherits `user/preferences` via persisted rule.
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_query",
+                "arguments": {
+                    "query": "clippy verification",
+                    "namespace": "repo/mindex/storage",
+                    "associate_depth": 0
+                }
+            }
+        }),
+    )
+    .await?;
+    let q_resp = read_jsonrpc_line(&mut reader).await?;
+    let hits = q_resp["result"]["structuredContent"]["hits"]
+        .as_array()
+        .ok_or_else(|| anyhow!("missing hits"))?;
+    let sup_hit = hits
+        .iter()
+        .find(|h| h["card"]["id"].as_str() == Some(superseding_id.as_str()))
+        .ok_or_else(|| anyhow!("inline superseding anchor disappeared from repo/mindex/storage"))?;
+    assert_eq!(sup_hit["card"]["namespace"], "repo/mindex/storage");
+    assert_eq!(
+        sup_hit["card"]["scope_qualifiers"],
+        json!(["Only on rustc >= 1.100"])
+    );
+    assert!(
+        hits.iter()
+            .any(|h| h["card"]["namespace"] == "user/preferences"),
+        "persisted repo -> user/preferences rule should surface user preference"
+    );
+
+    // 4. `memory_namespaces` with `include_rollups: true` includes virtual `repo/mindex` rollup & scope_rules.
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_namespaces",
+                "arguments": { "prefix": "repo", "include_rollups": true }
+            }
+        }),
+    )
+    .await?;
+    let ns_resp = read_jsonrpc_line(&mut reader).await?;
+    let ns_list = ns_resp["result"]["structuredContent"]["namespaces"]
+        .as_array()
+        .ok_or_else(|| anyhow!("missing namespaces"))?;
+    assert!(
+        ns_list
+            .iter()
+            .any(|n| n["namespace"] == "repo/mindex" && n["is_virtual"] == true)
+    );
+    assert_eq!(
+        ns_resp["result"]["structuredContent"]["scope_rules"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // 5. `memory_context` blends `repo/mindex/storage` + `user/preferences`.
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_context",
+                "arguments": {
+                    "namespace": "repo/mindex/storage",
+                    "task_hint": "clippy"
+                }
+            }
+        }),
+    )
+    .await?;
+    let ctx_resp = read_jsonrpc_line(&mut reader).await?;
+    let ctx_hits = ctx_resp["result"]["structuredContent"]["hits"]
+        .as_array()
+        .ok_or_else(|| anyhow!("missing context hits"))?;
+    assert!(
+        ctx_hits
+            .iter()
+            .any(|h| h["card"]["namespace"] == "repo/mindex/storage")
+    );
+    assert!(
+        ctx_hits
+            .iter()
+            .any(|h| h["card"]["namespace"] == "user/preferences")
+    );
+
+    // 6. `mindex_session_bootstrap` prompt recommends include_ancestors + fallback user/preferences.
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "prompts/get",
+            "params": {
+                "name": "mindex_session_bootstrap",
+                "arguments": { "namespace": "repo/mindex", "task_hint": "audit" }
+            }
+        }),
+    )
+    .await?;
+    let prompt_resp = read_jsonrpc_line(&mut reader).await?;
+    let prompt_text = prompt_resp["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing prompt text"))?;
+    assert!(prompt_text.contains("include_ancestors=true"));
+    assert!(prompt_text.contains("user/preferences"));
+
+    // 7. Scoped scrub & scoped export via `memory_maintain` (confined inside `<data_dir>/snapshots/`).
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_maintain",
+                "arguments": {
+                    "action": "export_jsonl",
+                    "path": "scoped_export.jsonl",
+                    "namespace": "repo/mindex"
+                }
+            }
+        }),
+    )
+    .await?;
+    let exp_resp = read_jsonrpc_line(&mut reader).await?;
+    assert_eq!(exp_resp["result"]["isError"], Value::Bool(false));
+    assert_eq!(
+        exp_resp["result"]["structuredContent"]["namespace"],
+        "repo/mindex"
+    );
+
+    send_jsonrpc_line(
+        &mut write_half,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_maintain",
+                "arguments": {
+                    "action": "scrub",
+                    "namespace": "repo/mindex"
+                }
+            }
+        }),
+    )
+    .await?;
+    let scrub_resp = read_jsonrpc_line(&mut reader).await?;
+    assert_eq!(scrub_resp["result"]["structuredContent"]["clean"], true);
+    assert_eq!(
+        scrub_resp["result"]["structuredContent"]["scanned_items"],
+        3
+    );
+
+    drop(write_half);
+    drop(reader);
+    server_task.await??;
+    store.close().await?;
+    Ok(())
+}

@@ -59,10 +59,12 @@ async fn concurrent_multi_process_stdio_processes_share_store() -> Result<()> {
     let data_dir = dir.path().to_path_buf();
 
     let worker_count = 6_usize;
+    let done_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(worker_count));
     let mut handles = Vec::with_capacity(worker_count);
 
     for idx in 0..worker_count {
         let dir_clone = data_dir.clone();
+        let barrier = std::sync::Arc::clone(&done_barrier);
         handles.push(tokio::spawn(async move {
             let (child, mut stdin, mut reader) = spawn_stdio_child(&dir_clone)?;
 
@@ -142,6 +144,9 @@ async fn concurrent_multi_process_stdio_processes_share_store() -> Result<()> {
                     .is_some_and(|a| !a.is_empty()),
                 "expected read-your-writes across broker: {query_resp}"
             );
+
+            // Wait for all peers to finish writes/reads before any process (including the leader) closes stdio.
+            let _ = barrier.wait().await;
 
             drop(stdin);
             drop(reader);

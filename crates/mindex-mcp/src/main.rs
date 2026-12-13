@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use mindex_core::Namespace;
+use mindex_core::{Namespace, ScopeRuleAction};
 use mindex_mcp::DEFAULT_HTTP_ADDR;
 use mindex_mcp::broker::{
     call_tool_over_uds, call_tools_over_uds, run_http_leader, run_stdio_auto_broker,
@@ -57,12 +57,46 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Export all immutable memories and edges to JSONL.
-    Export { path: PathBuf },
-    /// Import memories and edges from a JSONL snapshot.
+    /// Export immutable memories, edges, and scope rules to JSONL (optionally scoped to a namespace prefix).
+    Export {
+        path: PathBuf,
+        #[arg(long)]
+        namespace: Option<String>,
+    },
+    /// Import memories, edges, and scope rules from a JSONL snapshot.
     Import { path: PathBuf },
     /// Rebuild the Tantivy full-text index from persisted SurrealKV records.
     RebuildFts,
+    /// Manage append-only persisted namespace scope-inheritance rules.
+    Scope {
+        #[command(subcommand)]
+        action: ScopeCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScopeCommands {
+    /// Persist an immutable inheritance rule (`child` inherits `parent`).
+    Inherit {
+        child: String,
+        parent: String,
+        #[arg(long)]
+        rationale: Option<String>,
+    },
+    /// Persist an immutable uninheritance rule suppressing `child -> parent`.
+    Uninherit {
+        child: String,
+        parent: String,
+        #[arg(long)]
+        rationale: Option<String>,
+    },
+    /// List active persisted scope-inheritance rules (and optional append-only history).
+    List {
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
+        history: bool,
+    },
 }
 
 fn resolve_data_dir(explicit: Option<PathBuf>, local: bool) -> PathBuf {
@@ -253,19 +287,154 @@ where
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to run {uds_tool} via leader or UDS")))
 }
 
-async fn run_export(data_dir: &Path, path: &Path) -> Result<()> {
+async fn run_export(data_dir: &Path, path: &Path, namespace: Option<&str>) -> Result<()> {
     let path_owned = path.to_path_buf();
+    let parsed_ns = namespace.map(Namespace::parse).transpose()?;
+    let ns_arg = parsed_ns.as_ref().map(|n| n.as_str().to_owned());
     let out = run_leader_or_uds(
         data_dir,
         move |store| async move {
             let p = path_owned.clone();
-            let count = tokio::task::spawn_blocking(move || store.export_jsonl(&p)).await??;
-            Ok(json!({ "records_exported": count, "path": path_owned.display().to_string() }))
+            let ns_for_tx = parsed_ns.clone();
+            let count = tokio::task::spawn_blocking(move || {
+                store.export_jsonl_scoped(&p, ns_for_tx.as_ref())
+            })
+            .await??;
+            Ok(json!({
+                "records_exported": count,
+                "path": path_owned.display().to_string(),
+                "namespace": parsed_ns.as_ref().map(Namespace::as_str),
+            }))
         },
         "memory_maintain",
-        json!({ "action": "export_jsonl", "path": path.display().to_string() }),
+        json!({
+            "action": "export_jsonl",
+            "path": path.display().to_string(),
+            "namespace": ns_arg,
+        }),
     )
     .await?;
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+async fn run_scope(data_dir: &Path, action: ScopeCommands) -> Result<()> {
+    let out = match action {
+        ScopeCommands::Inherit {
+            child,
+            parent,
+            rationale,
+        } => {
+            let child_ns = Namespace::parse(&child)?;
+            let parent_ns = Namespace::parse(&parent)?;
+            let child_str = child_ns.as_str().to_owned();
+            let parent_str = parent_ns.as_str().to_owned();
+            let rat_uds = rationale.clone();
+            run_leader_or_uds(
+                data_dir,
+                move |store| async move {
+                    let rule = store
+                        .set_scope_rule(
+                            child_ns.clone(),
+                            parent_ns,
+                            ScopeRuleAction::Inherit,
+                            None,
+                            rationale,
+                        )
+                        .await?;
+                    let effective = store.resolve_inherited_scopes(&child_ns, None);
+                    Ok(json!({
+                        "action": "scope_inherit",
+                        "rule": rule,
+                        "effective_inherited": effective
+                            .into_iter()
+                            .map(|(ns, hop)| json!({ "namespace": ns, "hop": hop }))
+                            .collect::<Vec<_>>(),
+                    }))
+                },
+                "memory_maintain",
+                json!({
+                    "action": "scope_inherit",
+                    "child_namespace": child_str,
+                    "parent_namespace": parent_str,
+                    "rationale": rat_uds,
+                }),
+            )
+            .await?
+        }
+        ScopeCommands::Uninherit {
+            child,
+            parent,
+            rationale,
+        } => {
+            let child_ns = Namespace::parse(&child)?;
+            let parent_ns = Namespace::parse(&parent)?;
+            let child_str = child_ns.as_str().to_owned();
+            let parent_str = parent_ns.as_str().to_owned();
+            let rat_uds = rationale.clone();
+            run_leader_or_uds(
+                data_dir,
+                move |store| async move {
+                    let rule = store
+                        .set_scope_rule(
+                            child_ns.clone(),
+                            parent_ns,
+                            ScopeRuleAction::Uninherit,
+                            None,
+                            rationale,
+                        )
+                        .await?;
+                    let effective = store.resolve_inherited_scopes(&child_ns, None);
+                    Ok(json!({
+                        "action": "scope_uninherit",
+                        "rule": rule,
+                        "effective_inherited": effective
+                            .into_iter()
+                            .map(|(ns, hop)| json!({ "namespace": ns, "hop": hop }))
+                            .collect::<Vec<_>>(),
+                    }))
+                },
+                "memory_maintain",
+                json!({
+                    "action": "scope_uninherit",
+                    "child_namespace": child_str,
+                    "parent_namespace": parent_str,
+                    "rationale": rat_uds,
+                }),
+            )
+            .await?
+        }
+        ScopeCommands::List { prefix, history } => {
+            let parsed = prefix.as_deref().map(Namespace::parse).transpose()?;
+            let prefix_str = parsed.as_ref().map(|n| n.as_str().to_owned());
+            run_leader_or_uds(
+                data_dir,
+                move |store| async move {
+                    let active = store.active_scope_links(parsed.as_ref(), None);
+                    let mut payload = json!({
+                        "action": "scope_rules",
+                        "namespace": parsed.as_ref().map(Namespace::as_str),
+                        "active_rules": active,
+                        "count": active.len(),
+                    });
+                    if history {
+                        let hist = store.scope_rules_history(parsed.as_ref());
+                        if let Some(map) = payload.as_object_mut() {
+                            map.insert("history".to_owned(), json!(hist));
+                        }
+                    }
+                    Ok(payload)
+                },
+                "memory_maintain",
+                json!({
+                    "action": "scope_rules",
+                    "namespace": prefix_str,
+                    "include_history": history,
+                }),
+            )
+            .await?
+        }
+    };
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
@@ -360,14 +529,17 @@ async fn main() -> Result<()> {
         } => {
             run_inspect(&data_dir, prefix.as_deref(), limit, json).await?;
         }
-        Commands::Export { path } => {
-            run_export(&data_dir, &path).await?;
+        Commands::Export { path, namespace } => {
+            run_export(&data_dir, &path, namespace.as_deref()).await?;
         }
         Commands::Import { path } => {
             run_import(&data_dir, &path).await?;
         }
         Commands::RebuildFts => {
             run_rebuild_fts(&data_dir).await?;
+        }
+        Commands::Scope { action } => {
+            run_scope(&data_dir, action).await?;
         }
     }
 
